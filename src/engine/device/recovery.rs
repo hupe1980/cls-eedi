@@ -126,7 +126,7 @@ impl Checkpoint {
                         }
                         *busy |= family;
                     }
-                    let mut message = Message::new(id, "", Payload::Control(command.clone()));
+                    let mut message = Message::new(id, "", command.clone());
                     if entry.related {
                         message = message.related_to("");
                     }

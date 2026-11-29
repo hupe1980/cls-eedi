@@ -7,13 +7,12 @@
 //! Enable `eebus-pairing` to confirm commissioning from an authenticated SHIP session.
 //!
 //! ```
-//! use cls_eedi::wire::{Message, Payload, Read};
+//! use cls_eedi::wire::{Control, Limit, Message, Power};
 //!
-//! let query = Message::new("read-7", "operator", Payload::Read(Read {
-//!     parameters: vec!["limits".into()],
-//! }));
-//! let encoded = query.encode()?;
-//! assert_eq!(Message::decode(&encoded)?, query);
+//! // A 4,200 W consumption ceiling for one minute.
+//! let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
+//! let message = Message::new("limit-1", "operator", control);
+//! assert_eq!(Message::decode(&message.encode()?)?, message);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 #![forbid(unsafe_code)]

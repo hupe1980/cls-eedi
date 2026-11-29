@@ -21,7 +21,7 @@ fn consumption(seconds: u32) -> Control {
     }
 }
 fn message(id: &str, c: Control) -> Message {
-    Message::new(id, "operator", Payload::Control(c))
+    Message::new(id, "operator", c)
 }
 fn device(capacity: usize) -> LocalDevice {
     let mut dev = LocalDevice::new("house", "controller", false, capacity);

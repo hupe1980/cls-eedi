@@ -13,17 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut device = LocalDevice::new(route, "meter-room", false, 16);
     device.capabilities("capabilities-1", vec!["lpc".into()], receipt)?;
 
-    let control = Control {
-        limits: Some(Power {
-            consumption: Some(Limit {
-                value: 4200,
-                active: true,
-                duration: Some(60),
-            }),
-            production: None,
-        }),
-        ..Control::default()
-    };
+    let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
     let request = backend.send_control("limit-1", control, receipt)?;
     let incoming = Message::decode(&request.encode()?)?;
     let DeviceEvent::Apply { request_id } = device.receive(route, &incoming, "reply-1", receipt)?

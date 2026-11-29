@@ -1,6 +1,9 @@
-//! Serde's standard JSON deserializer permits arrays as positional structs.
-//! CLS.EEDI declares structs as JSON objects. Preserve that rule at *every*
-//! nesting level while continuing to skip unfamiliar object members.
+//! The decoder tree between the checked JSON pass and typed deserialization.
+//!
+//! Numbers are exact 64-bit integers or `Opaque`. No typed field accepts an opaque
+//! number and ignored extension members skip it, so no build-wide JSON number feature is
+//! needed. Structs must be JSON objects at every nesting level. Serde would otherwise
+//! accept arrays as positional structs.
 use serde::{
     de::{
         value::{MapDeserializer, SeqDeserializer},
@@ -8,28 +11,49 @@ use serde::{
     },
     Deserializer,
 };
-use serde_json::{Error, Value};
+use serde_json::Error;
+use std::collections::BTreeMap;
 
-pub(super) struct Json(pub Value);
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Node {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    /// A fraction or an integer outside the 64-bit range.
+    Opaque,
+    String(String),
+    Array(Vec<Node>),
+    Object(BTreeMap<String, Node>),
+}
 
-impl<'de> IntoDeserializer<'de, Error> for Json {
+impl Node {
+    pub(super) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> IntoDeserializer<'de, Error> for Node {
     type Deserializer = Self;
     fn into_deserializer(self) -> Self {
         self
     }
 }
-impl<'de> Deserializer<'de> for Json {
+impl<'de> Deserializer<'de> for Node {
     type Error = Error;
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match self.0 {
-            Value::Array(items) => {
-                SeqDeserializer::new(items.into_iter().map(Json)).deserialize_any(visitor)
-            }
-            Value::Object(items) => {
-                MapDeserializer::new(items.into_iter().map(|(k, v)| (k, Json(v))))
-                    .deserialize_any(visitor)
-            }
-            value => value.deserialize_any(visitor),
+        match self {
+            Self::Null => visitor.visit_unit(),
+            Self::Bool(b) => visitor.visit_bool(b),
+            Self::Int(i) => visitor.visit_i64(i),
+            Self::UInt(u) => visitor.visit_u64(u),
+            Self::Opaque => Err(Error::custom("number is not a 64-bit integer")),
+            Self::String(s) => visitor.visit_string(s),
+            Self::Array(items) => SeqDeserializer::new(items.into_iter()).deserialize_any(visitor),
+            Self::Object(items) => MapDeserializer::new(items.into_iter()).deserialize_any(visitor),
         }
     }
     fn deserialize_struct<V: Visitor<'de>>(
@@ -38,13 +62,13 @@ impl<'de> Deserializer<'de> for Json {
         _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        if !self.0.is_object() {
+        if !matches!(self, Self::Object(_)) {
             return Err(Error::custom("expected an object"));
         }
         self.deserialize_any(visitor)
     }
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        if self.0.is_null() {
+        if self == Self::Null {
             visitor.visit_none()
         } else {
             visitor.visit_some(self)
@@ -52,15 +76,15 @@ impl<'de> Deserializer<'de> for Json {
     }
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &'static str,
-        variants: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
         // All CLS.EEDI type discriminators are strings.
-        if !self.0.is_string() {
+        let Self::String(s) = self else {
             return Err(Error::custom("expected a discriminator string"));
-        }
-        self.0.deserialize_enum(name, variants, visitor)
+        };
+        visitor.visit_enum(s.into_deserializer())
     }
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         visitor.visit_unit()

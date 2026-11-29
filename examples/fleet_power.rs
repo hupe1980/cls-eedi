@@ -2,7 +2,7 @@
 use cls_eedi::{
     engine::{Clock, LocalDevice},
     metering::controllable_total_power,
-    wire::{Measurement, Message, Meter, MeterPower, Payload, ScaledNumber},
+    wire::{Measurement, Message, Meter, MeterPower, ScaledNumber},
 };
 use std::{error::Error, io::Write};
 
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut device = LocalDevice::new("site", "collector", false, 8);
     device.observe_meters(vec![aggregate])?;
     let state = device.snapshot(Clock::new(1_800_000_000, 0))?;
-    let envelope = Message::new("fleet-snapshot", "collector", Payload::State(state));
+    let envelope = Message::new("fleet-snapshot", "collector", state);
     let mut output = std::io::stdout().lock();
     output.write_all(&envelope.encode()?)?;
     writeln!(output)?;

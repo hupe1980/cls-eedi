@@ -28,6 +28,10 @@ rustc-ice-*.txt
 /specs/
 /.specify/
 /.agents/skills/speckit-*/
+/.claude/skills/speckit-*/
 
 # Generated documentation site.
 /site/public/
+
+# Local feedback reports for upstream crates.
+/FEEDBACK_*.md

@@ -8,7 +8,7 @@ edition = "2021"
 
 [dependencies]
 cls-eedi = { path = "../..", features = ["eebus", "eebus-pairing"] }
-eebus = { version = "=0.14.0", default-features = false, features = ["runtime", "aws-lc-rs", "pairing"] }
+eebus = { version = "=0.16.0", default-features = false, features = ["runtime", "aws-lc-rs", "pairing"] }
 
 [dev-dependencies]
 hex = "0.4"

@@ -10,7 +10,7 @@
 <div class="plot" aria-hidden="true"><div class="signal"></div></div>
 <dl class="timing"><div><dt>Requested</dt><dd>60 s</dd></div><div><dt>Readback at</dt><dd>10 s</dd></div><div><dt>Remaining</dt><dd>50 s</dd></div></dl>
 </figure></div></section>
-<section class="wrap start"><div><h2>Use cls-eedi in your project</h2><p>The default build includes the protocol engine. Enable MQTT or EEBUS when you connect a broker or equipment.</p></div>
+<section class="wrap start"><div><h2>Use cls-eedi in your project</h2><p>The default build includes the protocol engine and needs Rust 1.88. Enable MQTT (Rust 1.89) or EEBUS when you connect a broker or equipment.</p></div>
 <div class="terminal"><span>Add the Rust library</span><pre><code>cargo add cls-eedi</code></pre></div></section>
 <section class="wrap topics"><h2>Integration guides</h2><div class="links">
 {% set guide = get_section(path="guide/_index.md") %}{% for item in guide.pages %}<a href="guide/{{ item.slug }}/"><h3>{{ item.title }}</h3><p>{{ item.description }}</p></a>{% endfor %}</div></section>

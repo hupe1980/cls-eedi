@@ -139,7 +139,7 @@ fn device(active: bool, watts: i64) -> LocalDevice {
     device
         .receive(
             "inverter",
-            &Message::new("cmd", "operator", Payload::Control(control)),
+            &Message::new("cmd", "operator", control),
             "unused",
             clock(0),
         )

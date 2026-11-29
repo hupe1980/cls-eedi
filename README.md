@@ -4,7 +4,7 @@ Rust components for KEO CLS.EEDI 1.2.0. A grid backend sends a power limit or a 
 
 ## Install
 
-Add the library with `cargo add cls-eedi`. Install the CLI with `cargo install --locked cls-eedi` or `brew install hupe1980/tap/cls-eedi`.
+Add the library with `cargo add cls-eedi`. It needs Rust 1.88, or 1.89 with `mqtt`. Install the CLI with `cargo install --locked cls-eedi` or `brew install hupe1980/tap/cls-eedi`.
 
 ## Run a local exchange
 
@@ -17,6 +17,17 @@ cargo run --quiet --locked -- meters < examples/meters.json
 ```
 
 The first command applies a 4,200 W consumption ceiling for one minute. A duplicate delivery reuses the acknowledgement. Ten seconds later, the backend reads 50 seconds remaining. The other commands validate a selective read and display the sample’s signed meter readings. [Getting started](https://hupe1980.github.io/cls-eedi/guide/getting-started/)
+
+## Send a limit
+
+```rust
+use cls_eedi::wire::{Control, Limit, Message, Power};
+
+let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
+let bytes = Message::new("limit-1", "operator", control).encode()?;
+```
+
+On the wire, the limit nests as `limits.power.active.consumption`. Decoding rejects a direction at any other level instead of reading it as no limit.
 
 ## Choose an integration
 

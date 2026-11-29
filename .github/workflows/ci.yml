@@ -7,6 +7,17 @@ on:
 permissions:
   contents: read
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88 1.89 --profile minimal
+      - name: Core and EEBUS on the declared rust-version
+        run: cargo +1.88 test --locked --features eebus-pairing
+      - name: MQTT on the rumqttc-v5-next floor
+        run: cargo +1.89 check --locked --features mqtt --all-targets
   verify:
     runs-on: ubuntu-latest
     env:
@@ -30,6 +41,9 @@ jobs:
           if grep -Eq '^eebus v' "$RUNNER_TEMP/core-dependencies"; then exit 1; fi
           cargo tree --locked --features eebus --edges normal --prefix none > "$RUNNER_TEMP/adapter-dependencies"
           if grep -Eq '^(tokio|rumqttc-v5-next|rustls|aws-lc-rs) v' "$RUNNER_TEMP/adapter-dependencies"; then exit 1; fi
+          # Cargo unifies features: cls-eedi must not switch on serde_json/arbitrary_precision for its consumers.
+          cargo tree --locked --all-features --edges normal,features --invert serde_json > "$RUNNER_TEMP/serde-json-features"
+          if grep -q 'arbitrary_precision' "$RUNNER_TEMP/serde-json-features"; then exit 1; fi
       - run: cargo test --locked --all-features
       - name: Verify recovery across process termination
         run: python3 interop/restart/check.py

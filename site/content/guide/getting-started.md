@@ -25,6 +25,17 @@ cargo run --quiet --bin cls-eedi -- check < examples/read.json
 
 Expected output is `valid read (CLS.EEDI 1.2.0)`. This validates the envelope without connecting to equipment. Device capabilities, current state and permissions determine whether a live operation can succeed.
 
+## Build a control
+
+```rust
+use cls_eedi::wire::{Control, Limit, Message, Power};
+
+let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
+let bytes = Message::new("limit-1", "operator", control).encode()?;
+```
+
+The library flattens `limits.power.active.consumption` to `limits.consumption`. Hand-written JSON must keep the full nesting: decoding rejects a direction at any other level. A standalone control carries one property with one direction.
+
 ## Follow a power limit
 
 ```sh

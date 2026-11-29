@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+Breaking changes for consumers embedding the crate.
+
+- cls-eedi no longer enables `serde_json/arbitrary_precision`, so other crates in your build keep their own JSON number handling. Exact integer decoding is unchanged.
+- Decoding rejects `consumption` or `production` outside `power.active` in `limits` and `failsafes` with schema code 1. Previously such a direction was read as no limit.
+- `Message::new` accepts any payload type directly. New constructors: `Control::limits`, `Control::failsafes`, `Power::consumption`, `Power::production`, `Limit::active`, `Limit::inactive` and `Limit::lasting`.
+- Requires Rust 1.88, or 1.89 with `mqtt`. Uses `sha2` 0.11 and `eebus` 0.16.
+
 ## 0.1.0
 
 First implementation release for KEO CLS.EEDI 1.2.0.

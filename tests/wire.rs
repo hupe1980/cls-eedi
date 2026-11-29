@@ -381,3 +381,92 @@ fn an_unexpected_related_read_reports_a_protocol_error() {
     malformed["data"]["parameters"] = json!(false);
     assert_eq!(failure_code(&malformed), Some(1));
 }
+
+#[test]
+fn build_does_not_unify_arbitrary_precision_into_serde_json() {
+    // With the feature, serde_json parses out-of-range numbers instead of rejecting them.
+    assert!(serde_json::from_str::<Value>("1e400").is_err());
+}
+
+#[test]
+fn misplaced_power_directions_are_refused_not_read_as_empty() {
+    let limit = json!({"value":4200,"active":true});
+    for property in ["limits", "failsafes"] {
+        let direction = if property == "limits" {
+            limit.clone()
+        } else {
+            json!(1500)
+        };
+        let misplaced = [
+            json!({"consumption": direction}),
+            json!({"power":{"production": direction}}),
+            json!({"power":{"active":{"consumption": direction}},"production": direction}),
+        ];
+        for body in misplaced {
+            for kind in ["control", "state"] {
+                let mut data = json!({ property: body });
+                if kind == "state" {
+                    data["timestamp"] = json!(0);
+                }
+                let v = envelope(kind, data);
+                let err = decode(v.clone()).unwrap_err();
+                assert!(err.to_string().contains(property), "{err}");
+                if kind == "control" {
+                    assert_eq!(failure_code(&v), Some(1));
+                    let direct = serde_json::from_value::<Control>(json!({ property: body }));
+                    assert!(direct.is_err(), "{property}: {body}");
+                } else {
+                    let direct =
+                        serde_json::from_value::<State>(json!({"timestamp":0, property: body}));
+                    assert!(direct.is_err(), "{property}: {body}");
+                }
+            }
+        }
+    }
+    // Members that are not directions stay valid extensions at every level.
+    let v = envelope(
+        "state",
+        json!({"timestamp":0,"limits":{"vendor":1e300,"power":{"note":"x","active":{"consumption":limit}}}}),
+    )
+    .to_string()
+    .replace("1e300", "1e100000");
+    let Payload::State(state) = Message::decode(v.as_bytes()).unwrap().payload else {
+        panic!()
+    };
+    assert_eq!(state.limits.unwrap().consumption.unwrap().value, 4200);
+}
+
+#[test]
+fn constructors_build_valid_standalone_controls() {
+    let limit = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
+    let failsafe = Control::failsafes(Power::production(1500));
+    let encoded: Value =
+        serde_json::from_slice(&Message::new("c", "operator", limit).encode().unwrap()).unwrap();
+    assert_eq!(
+        encoded["data"]["limits"],
+        json!({"power":{"active":{"consumption":{"value":4200,"active":true,"duration":60}}}})
+    );
+    let encoded: Value =
+        serde_json::from_slice(&Message::new("f", "operator", failsafe).encode().unwrap()).unwrap();
+    assert_eq!(
+        encoded["data"]["failsafes"],
+        json!({"power":{"active":{"production":1500}}})
+    );
+    let release = Control::limits(Power::production(Limit::inactive(0)));
+    assert!(Message::new("r", "operator", release).encode().is_ok());
+    // A zero-second lifetime is still refused at encode time.
+    let zero = Control::limits(Power::consumption(Limit::active(1).lasting(0)));
+    assert!(Message::new("z", "operator", zero).encode().is_err());
+}
+
+#[test]
+fn huge_extension_numbers_stay_within_the_byte_budget() {
+    let digits = "9".repeat(200 * 1024);
+    let v = envelope("read", json!({"extension":0}))
+        .to_string()
+        .replace(
+            "\"extension\":0",
+            &format!("\"extension\":{digits}.5e-99999"),
+        );
+    assert!(Message::decode(v.as_bytes()).is_ok());
+}

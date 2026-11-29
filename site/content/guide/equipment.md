@@ -23,11 +23,11 @@ cargo test --locked --manifest-path interop/eebus/Cargo.toml --test limitation
 
 `LimitAdapter::new` takes ownership of the SPINE engine with those two reply events queued and borrows the route's `LocalDevice`. Supply the fully qualified client and server feature addresses. Call `dispatch(request_id, clock)`, then `poll_transmit()`. Pass the matching session's response to `handle_datagram`; a returned `Completion` contains the equipment result and any CLS.EEDI acknowledgement. Use `into_engine()` after completion to resume ordinary SPINE traffic and release the local-device borrow for checkpointing. Poll the adapter's `deadline()` in the host event loop. Dropping a pending adapter discards the SPINE retry queue and releases the local engine for reconciliation.
 
-The harness exchanges real SPINE messages with in-memory equipment actors. Deployment evidence for physical power, authenticated hardware and site timing still comes from the actual installation. [EEBUS peer revision](https://github.com/hupe1980/eebus/tree/32326543f7d01368f7e819357215855039344f96)
+The harness exchanges real SPINE messages with in-memory equipment actors. Deployment evidence for physical power, authenticated hardware and site timing still comes from the actual installation. [EEBUS peer revision](https://github.com/hupe1980/eebus/tree/2c0ee6d8ea4b8b4c670c47f07f305f24198fce14)
 
 Send the write promptly after dispatch. The adapter deducts time already elapsed on the local clock. The equipment starts the transmitted relative duration on receipt, so subsequent transport delay can shift its physical expiry.
 
-KEO represents a production ceiling as a nonnegative watt magnitude. EEBUS LPP 1.0.0 §2.8.1 uses the passive sign convention, so a 1,500 W production ceiling is −1,500 W in the SPINE write. The released EEBUS 0.14.0 inverter actor accepts this signed write when its heartbeat is fresh and rejects it when the heartbeat is absent. The integration suite checks both results and the original expiry deadline. [EEBUS specifications](https://www.eebus.org/specifications/)
+KEO represents a production ceiling as a nonnegative watt magnitude. EEBUS LPP 1.0.0 §2.8.1 uses the passive sign convention, so a 1,500 W production ceiling is −1,500 W in the SPINE write. The released EEBUS 0.16.0 inverter actor accepts this signed write when its heartbeat is fresh and rejects it when the heartbeat is absent. The integration suite checks both results and the original expiry deadline. [EEBUS specifications](https://www.eebus.org/specifications/)
 
 ## Check commissioning status
 

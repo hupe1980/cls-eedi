@@ -135,7 +135,7 @@ impl Backend {
             if item.at > journal.tick {
                 return Err(EngineError::Checkpoint);
             }
-            Message::new(id, &self.source, Payload::Control(item.control.clone()))
+            Message::new(id, &self.source, item.control.clone())
                 .encode()
                 .map_err(|_| EngineError::Checkpoint)?;
             Deadlines::default()

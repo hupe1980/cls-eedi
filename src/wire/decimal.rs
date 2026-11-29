@@ -1,16 +1,20 @@
 //! JSON Schema integers are mathematical integers. A peer may send 4300.0 or
 //! 4.3e3. Normalize exact integer tokens before serde_json converts them to f64.
 //! A rounding-based conversion can change both control watts and meter readings.
-use serde_json::Number;
+use super::object::Node;
 
-/// The caller obtains the token from RawValue, which has checked JSON syntax. Keep
-/// arbitrary extension numbers as genuine JSON numbers. Known fields can only
-/// consume exact integers within their declared ranges.
-pub(super) fn number(token: &str) -> Result<Number, serde_json::Error> {
-    if let Some(integer) = exact_integer(token) {
-        integer.parse()
+/// The caller obtains the token from RawValue, which has checked JSON syntax. Every
+/// number that is not an exact 64-bit integer becomes `Opaque`: extensions may carry it,
+/// known fields reject it.
+pub(super) fn number(token: &str) -> Node {
+    let integer = exact_integer(token);
+    let text = integer.as_deref().unwrap_or(token);
+    if let Ok(u) = text.parse::<u64>() {
+        Node::UInt(u)
+    } else if let Ok(i) = text.parse::<i64>() {
+        Node::Int(i)
     } else {
-        token.parse()
+        Node::Opaque
     }
 }
 

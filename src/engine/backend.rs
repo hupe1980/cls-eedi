@@ -282,8 +282,7 @@ impl Backend {
                     return Err(EngineError::ReconciliationRequired);
                 }
                 let desired = self.confirmed_settings(now)?;
-                let reply = Message::new(reply_id, &self.source, Payload::Control(desired))
-                    .related_to(&message.id);
+                let reply = Message::new(reply_id, &self.source, desired).related_to(&message.id);
                 let reply = checked(reply).map_err(|_| EngineError::DesiredState)?;
                 Ok(BackendEvent::Reply(Box::new(reply)))
             }

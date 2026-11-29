@@ -36,6 +36,32 @@ pub struct Limit {
     )]
     pub duration: Option<u32>,
 }
+impl Limit {
+    /// An applied ceiling in watts, without an expiry.
+    #[must_use]
+    pub const fn active(watts: i64) -> Self {
+        Self {
+            value: watts,
+            active: true,
+            duration: None,
+        }
+    }
+    /// A released ceiling. Some peers expect zero watts here.
+    #[must_use]
+    pub const fn inactive(watts: i64) -> Self {
+        Self {
+            value: watts,
+            active: false,
+            duration: None,
+        }
+    }
+    /// Expires `seconds` after receipt. Controls reject zero.
+    #[must_use]
+    pub const fn lasting(mut self, seconds: u32) -> Self {
+        self.duration = Some(seconds);
+        self
+    }
+}
 
 /// Directions within an active-power property.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
@@ -53,6 +79,22 @@ pub struct Power<T> {
         deserialize_with = "present"
     )]
     pub production: Option<T>,
+}
+impl<T> Power<T> {
+    #[must_use]
+    pub const fn consumption(value: T) -> Self {
+        Self {
+            consumption: Some(value),
+            production: None,
+        }
+    }
+    #[must_use]
+    pub const fn production(value: T) -> Self {
+        Self {
+            consumption: None,
+            production: Some(value),
+        }
+    }
 }
 
 /// SHIP pairing material. Debug output is redacted.
@@ -316,7 +358,29 @@ pub struct Meter {
     pub power: Option<MeterPower>,
 }
 
-/// Backend desired settings.
+/// Backend desired settings. A standalone control carries exactly one property and,
+/// for `limits` and `failsafes`, exactly one direction.
+///
+/// On the wire both power properties nest as `power.active.{consumption,production}`.
+/// The library flattens that to [`Power`] and rejects a direction at any other level.
+///
+/// ```
+/// use cls_eedi::wire::{Control, Limit, Message, Payload, Power, WireError};
+///
+/// let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
+/// let json = r#"{"type":"de.keo-connectivity.clseedi.control","id":"limit-1",
+///   "source":"operator","specversion":"1.0","data":{"protocol":"1.2.0",
+///   "limits":{"power":{"active":{"consumption":{"value":4200,"active":true,"duration":60}}}}}}"#;
+/// assert_eq!(Message::decode(json.as_bytes())?.payload, Payload::Control(control));
+///
+/// let misplaced = json.replace(r#"{"power":{"active":{"consumption""#, r#"{"consumption""#)
+///     .replace("}}}}}}", "}}}}");
+/// assert_eq!(
+///     Message::decode(misplaced.as_bytes()),
+///     Err(WireError::Field("limits direction outside power.active"))
+/// );
+/// # Ok::<(), cls_eedi::wire::WireError>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Control {
@@ -345,8 +409,40 @@ pub struct Control {
     )]
     pub notify: Option<Notify>,
 }
+impl Control {
+    /// A standalone limit control. Pass a single direction.
+    #[must_use]
+    pub fn limits(limits: Power<Limit>) -> Self {
+        Self {
+            limits: Some(limits),
+            ..Self::default()
+        }
+    }
+    /// A standalone failsafe control in watts. Pass a single direction.
+    #[must_use]
+    pub fn failsafes(failsafes: Power<i64>) -> Self {
+        Self {
+            failsafes: Some(failsafes),
+            ..Self::default()
+        }
+    }
+}
 
-/// Local device snapshot, selective reply or unsolicited update.
+/// Local device snapshot, selective reply or unsolicited update. `limits` and `failsafes`
+/// use the same `power.active` nesting as [`Control`].
+///
+/// ```
+/// use cls_eedi::wire::{Message, Payload};
+///
+/// let json = r#"{"type":"de.keo-connectivity.clseedi.state","id":"state-1",
+///   "source":"meter-room","specversion":"1.0","data":{"protocol":"1.2.0",
+///   "timestamp":1800000000,"failsafes":{"power":{"active":{"production":1500}}}}}"#;
+/// let Payload::State(state) = Message::decode(json.as_bytes())?.payload else {
+///     unreachable!()
+/// };
+/// assert_eq!(state.failsafes.and_then(|f| f.production), Some(1500));
+/// # Ok::<(), cls_eedi::wire::WireError>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
@@ -420,17 +516,29 @@ pub struct Status {
 
 mod power_property {
     use super::*;
+    use serde::de::{Error as _, IgnoredAny};
+
+    // `consumption`/`production` outside `power.active` would otherwise be ignored as
+    // unknown members and read as no direction. Both levels record them to refuse them.
     #[derive(Serialize, Deserialize)]
     #[serde(bound(deserialize = "T: Deserialize<'de>"))]
     struct Property<T> {
         #[serde(default, deserialize_with = "present")]
         power: Option<Active<T>>,
+        #[serde(default, skip_serializing, deserialize_with = "present")]
+        consumption: Option<IgnoredAny>,
+        #[serde(default, skip_serializing, deserialize_with = "present")]
+        production: Option<IgnoredAny>,
     }
     #[derive(Serialize, Deserialize)]
     #[serde(bound(deserialize = "T: Deserialize<'de>"))]
     struct Active<T> {
         #[serde(default, deserialize_with = "present")]
         active: Option<T>,
+        #[serde(default, skip_serializing, deserialize_with = "present")]
+        consumption: Option<IgnoredAny>,
+        #[serde(default, skip_serializing, deserialize_with = "present")]
+        production: Option<IgnoredAny>,
     }
 
     pub fn serialize<T: Serialize, S: Serializer>(
@@ -442,15 +550,29 @@ mod power_property {
             .map(|active| Property {
                 power: Some(Active {
                     active: Some(active),
+                    consumption: None,
+                    production: None,
                 }),
+                consumption: None,
+                production: None,
             })
             .serialize(serializer)
     }
     pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Power<T>>, D::Error> {
+        let property = Property::<Power<T>>::deserialize(deserializer)?;
+        let misplaced = |c: &Option<IgnoredAny>, p: &Option<IgnoredAny>| c.is_some() || p.is_some();
+        if misplaced(&property.consumption, &property.production)
+            || property
+                .power
+                .as_ref()
+                .is_some_and(|p| misplaced(&p.consumption, &p.production))
+        {
+            return Err(D::Error::custom("direction outside power.active"));
+        }
         Ok(Some(
-            Property::<Power<T>>::deserialize(deserializer)?
+            property
                 .power
                 .and_then(|power| power.active)
                 .unwrap_or(Power {
@@ -481,3 +603,13 @@ impl Payload {
         }
     }
 }
+macro_rules! payload_from {
+    ($($ty:ident => $variant:ident),*) => {$(
+        impl From<$ty> for Payload {
+            fn from(value: $ty) -> Self {
+                Self::$variant(value)
+            }
+        }
+    )*};
+}
+payload_from!(Control => Control, State => State, Read => Read, Ack => Ack, Status => LocalDeviceStatus);

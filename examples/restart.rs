@@ -79,17 +79,7 @@ fn boundary(name: &str) -> Result<()> {
 }
 
 fn request() -> Control {
-    Control {
-        limits: Some(Power {
-            production: None,
-            consumption: Some(Limit {
-                value: 4200,
-                active: true,
-                duration: Some(60),
-            }),
-        }),
-        ..Control::default()
-    }
+    Control::limits(Power::consumption(Limit::active(4200).lasting(60)))
 }
 
 // The synthetic equipment has its own independently persisted history. It

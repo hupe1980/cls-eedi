@@ -1,6 +1,6 @@
 # EEBUS equipment interoperability
 
-Run the suite from the repository root. It uses EEBUS 0.14.0 software peers, in-memory SPINE sessions and ephemeral SHIP identities.
+Run the suite from the repository root. It uses EEBUS 0.16.0 software peers, in-memory SPINE sessions and ephemeral SHIP identities.
 
 ```sh
 cargo test --locked --manifest-path interop/eebus/Cargo.toml
@@ -13,4 +13,4 @@ cargo test --locked --manifest-path interop/eebus/Cargo.toml
 | `commissioning` | The device replaces a trust list containing a certificate and an SKI. A malformed certificate leaves both original records intact. |
 | `pairing` | A signed DNS-SD announcement and authenticated loopback SHIP connection establish the peer SKI. A selective CLS.EEDI read returns the confirmed identity. |
 
-Run a single suite with `--test limitation`, for example. Physical load response, site multicast routing and vendor firmware require validation on the installation. [Equipment guide](https://hupe1980.github.io/cls-eedi/guide/equipment/) · [EEBUS 0.14.0](https://github.com/hupe1980/eebus/releases/tag/v0.14.0)
+Run a single suite with `--test limitation`, for example. Physical load response, site multicast routing and vendor firmware require validation on the installation. [Equipment guide](https://hupe1980.github.io/cls-eedi/guide/equipment/) · [EEBUS 0.16.0](https://github.com/hupe1980/eebus/releases/tag/v0.16.0)
