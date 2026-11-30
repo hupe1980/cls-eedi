@@ -100,7 +100,7 @@ def check(peer, port):
             if (e := json.loads(line)).get("executable")
         )
 
-    device_bin = build(root, ["--features", "mqtt", "--example", "mqtt_device"])
+    device_bin = build(root, ["--features", "mqtt,aws-lc-rs", "--example", "mqtt_device"])
     deferred_bin = build(
         root,
         [
@@ -110,7 +110,7 @@ def check(peer, port):
             "deferred_device",
         ],
     )
-    reader = build(root, ["--features", "mqtt", "--example", "mqtt_read"])
+    reader = build(root, ["--features", "mqtt,aws-lc-rs", "--example", "mqtt_read"])
     peer_bin = build(peer, ["--bin", "umsb"])
     callbacks = queue.Queue()
 

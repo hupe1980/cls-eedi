@@ -68,7 +68,11 @@ port=$(docker port "$plain" 1883/tcp)
 export CLS_EEDI_BROKER_PORT="${port##*:}"
 port=$(docker port "$container" 8883/tcp)
 export CLS_EEDI_TLS_PORT="${port##*:}"
-cargo test --locked --features mqtt --test transport independent_mqtt5 -- --ignored --test-threads=1
+for provider in aws-lc-rs ring; do
+    # Each run starts without the previous run's retained presence.
+    for broker in "$plain" "$container"; do docker exec "$broker" emqx ctl retainer clean >/dev/null; done
+    cargo test --locked --features "mqtt,$provider" --test transport independent_mqtt5 -- --ignored --test-threads=1
+done
 if [[ ${1:-} == --with-smgw ]]; then
     cargo test --locked --manifest-path interop/smgw/Cargo.toml -- --include-ignored
 fi

@@ -6,6 +6,10 @@
 //! Use [`metering`] to sum signed active power across provisioned devices.
 //! Enable `eebus-pairing` to confirm commissioning from an authenticated SHIP session.
 //!
+//! `mqtt` and `eebus-pairing` need exactly one TLS crypto provider: `aws-lc-rs`
+//! or `ring`. Both transports use it, and neither installs or reads the rustls
+//! process default.
+//!
 //! ```
 //! use cls_eedi::wire::{Control, Limit, Message, Power};
 //!
@@ -16,6 +20,28 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 #![forbid(unsafe_code)]
+
+#[cfg(all(
+    any(feature = "mqtt", feature = "eebus-pairing"),
+    not(any(feature = "aws-lc-rs", feature = "ring"))
+))]
+compile_error!("cls-eedi: `mqtt` and `eebus-pairing` need a TLS crypto provider: enable `aws-lc-rs` or `ring`.");
+#[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+compile_error!(
+    "cls-eedi: `aws-lc-rs` and `ring` are both enabled. Enable exactly one TLS crypto provider."
+);
+
+/// TLS crypto provider compiled into `mqtt` and `eebus-pairing`.
+///
+/// ```
+/// assert!(["aws-lc-rs", "ring"].contains(&cls_eedi::CRYPTO_PROVIDER));
+/// ```
+#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+pub const CRYPTO_PROVIDER: &str = if cfg!(feature = "aws-lc-rs") {
+    "aws-lc-rs"
+} else {
+    "ring"
+};
 
 #[cfg(feature = "eebus")]
 pub mod eebus;

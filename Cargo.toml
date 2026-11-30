@@ -1,6 +1,6 @@
 [package]
 name = "cls-eedi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Rust protocol engine for KEO CLS.EEDI grid-device messaging"
@@ -12,13 +12,16 @@ readme = "README.md"
 include = ["/src/**", "/examples/**", "/benches/**", "/tests/**", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE", "/Cargo.lock"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["mqtt", "eebus-pairing", "aws-lc-rs"]
 
 [features]
 default = []
 eebus = ["dep:eebus"]
-eebus-pairing = ["eebus", "eebus/runtime", "eebus/pairing", "eebus/aws-lc-rs"]
+eebus-pairing = ["eebus", "eebus/runtime", "eebus/pairing"]
 mqtt = ["dep:futures-util", "dep:rumqttc", "dep:tokio", "dep:uuid"]
+# TLS crypto provider for `mqtt` and `eebus-pairing`. Enable exactly one.
+aws-lc-rs = ["rumqttc?/use-rustls-aws-lc", "eebus?/aws-lc-rs"]
+ring = ["rumqttc?/use-rustls-ring", "eebus?/ring"]
 
 [dependencies]
 eebus = { version = "0.16.0", default-features = false, optional = true }
@@ -28,7 +31,7 @@ thiserror = "2"
 semver = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
-rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["stream", "use-rustls-aws-lc"], optional = true }
+rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["stream", "use-rustls-no-provider"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 sha2 = { version = "0.11", default-features = false }
 

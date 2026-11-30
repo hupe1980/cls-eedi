@@ -7,7 +7,7 @@ edition = "2021"
 [workspace]
 
 [dev-dependencies]
-cls-eedi = { path = "../..", features = ["mqtt"] }
+cls-eedi = { path = "../..", features = ["mqtt", "ring"] }
 smgw-cls = { version = "0.5", features = ["runtime"] }
 openssl = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }

@@ -34,7 +34,7 @@ KEO represents a production ceiling as a nonnegative watt magnitude. EEBUS LPP 1
 A valid local-device trust readback can contain the original SHIP pairing secret. Use the summary mode when checking installation progress. It requests only the local trust property and emits a timestamp and three counts. For a saved capture, use `cls-eedi trust-summary`.
 
 ```sh
-cargo run --quiet --locked --features mqtt --example mqtt_read -- \
+cargo run --quiet --locked --features mqtt,aws-lc-rs --example mqtt_read -- \
   1883 clseedi/to-localdevice/demo clseedi/from-localdevice/demo --trust-summary
 ```
 
@@ -50,7 +50,7 @@ A report with `trust: null` means the state omitted trust. Three zero counts mea
 
 Stage the full trust list before changing equipment. For certificate entries, verify and install each certificate in the equipment trust store, then supply one `InstalledCertificate` with the submitted DER hex and observed SKI per distinct certificate to `Outcome::Trusted`. For a list containing only direct SKIs and pairing-service entries, use `Outcome::Accepted` after equipment acceptance. A rejected replacement preserves the previous inventory.
 
-Capture `LocalDevice::trust_revision()` when starting pairing after equipment acceptance. Enable `eebus-pairing` to use the EEBUS runtime with AWS-LC. After the SHIP handshake and access-methods exchange, call `eebus::confirm_pairing(&mut device, revision, &connection)`. It matches the peer’s advertised SHIP ID and TLS leaf fingerprint to the accepted entry and records the SKI from that same connection. A signed discovery announcement alone is insufficient. A peer that supplies no SHIP ID leaves the entry pending.
+Capture `LocalDevice::trust_revision()` when starting pairing after equipment acceptance. Enable `eebus-pairing` with `aws-lc-rs` or `ring` to use the EEBUS runtime. After the SHIP handshake and access-methods exchange, call `eebus::confirm_pairing(&mut device, revision, &connection)`. It matches the peer’s advertised SHIP ID and TLS leaf fingerprint to the accepted entry and records the SKI from that same connection. A signed discovery announcement alone is insufficient. A peer that supplies no SHIP ID leaves the entry pending.
 
 A first confirmation returns `true`. Checkpoint the updated device before publishing trust readback. An identical callback returns `false`. A pending replacement requires reconciliation, and a superseded revision cannot change the active list. Applications with their own SHIP stack can pass their verified peer identity to `LocalDevice::pairing_established`.
 

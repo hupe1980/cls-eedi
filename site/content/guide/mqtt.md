@@ -8,6 +8,8 @@ weight = 2
 
 Provision a pair of directional base topics for each local device. Bind identities to those topics in the broker ACLs and supply the trusted broker certificate configuration to the client. Subsequent devices use an escaped SHIP ID in the final topic level. Assign backend and local-device roles consistently on both ends.
 
+Enable `mqtt` with one TLS crypto provider, `aws-lc-rs` or `ring`. Pick the one the rest of the binary uses. The client builds its TLS configuration from that provider and leaves the rustls process default untouched.
+
 Retained online presence includes the connection timestamp. The offline will omits it because a broker cannot know the failure time when a device connects. A broker delivery receipt confirms transfer. Equipment acceptance is reported by a correlated CLS.EEDI acknowledgement.
 
 ## Enforce device permissions at the broker
@@ -21,7 +23,7 @@ Drive the synchronous MQTT session by polling it regularly. A poll deadline can 
 With a subscriber on the provisioned device route, run the read-only example from a checkout.
 
 ```sh
-cargo run --locked --features mqtt --example mqtt_read -- \
+cargo run --locked --features mqtt,aws-lc-rs --example mqtt_read -- \
   1883 clseedi/to-localdevice/demo clseedi/from-localdevice/demo --field limits
 ```
 

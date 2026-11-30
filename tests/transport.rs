@@ -107,6 +107,25 @@ mod broker {
     }
 
     #[test]
+    fn tls_uses_the_compiled_provider_without_the_process_default() {
+        use rumqttc::tokio_rustls::rustls::crypto::CryptoProvider;
+        const ANCHOR: &str = "-----BEGIN CERTIFICATE-----
+MIIBdTCCARqgAwIBAgIUH4Q1ilYNLhTogcKQziFbDePG4gYwCgYIKoZIzj0EAwIw
+HzEdMBsGA1UEAwwUY2xzLWVlZGkgdGVzdCBhbmNob3IwIBcNMjYxMTMwMDYxNTE1
+WhgPMjEyNjExMDYwNjE1MTVaMB8xHTAbBgNVBAMMFGNscy1lZWRpIHRlc3QgYW5j
+aG9yMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELLSn8MsygVbkvafSHmHfn8Cc
+NOW178L9ZPVf+95qrb4tr6IzRtxUe9dawkCWrWWryhU2o93EwtYbF96y8sAsK6My
+MDAwHQYDVR0OBBYEFMhM2/iMLQlCH4bOJp8aPvVA/0YlMA8GA1UdEwEB/wQFMAMB
+Af8wCgYIKoZIzj0EAwIDSQAwRgIhAMJ5SzVuesoZSsYU58CUPgeGn1cZT+/E1/FW
+yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
+-----END CERTIFICATE-----
+";
+        assert!(CryptoProvider::get_default().is_none());
+        Broker::tls("gw", "broker.example", 8883, ANCHOR.into(), None).unwrap();
+        assert!(CryptoProvider::get_default().is_none());
+    }
+
+    #[test]
     fn plaintext_is_restricted_to_numeric_loopback() {
         assert!(Broker::loopback("test", IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1883).is_err());
         assert!(Broker::loopback("", IpAddr::V4(Ipv4Addr::LOCALHOST), 1883).is_err());

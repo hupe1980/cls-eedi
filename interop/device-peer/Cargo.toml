@@ -7,4 +7,4 @@ publish = false
 [workspace]
 
 [dependencies]
-cls-eedi = { path = "../..", features = ["mqtt"] }
+cls-eedi = { path = "../..", features = ["mqtt", "aws-lc-rs"] }

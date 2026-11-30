@@ -16,7 +16,7 @@ From a checkout, try the bundled capture with `cargo run --quiet --locked -- met
 
 ```sh
 cargo build --locked --bin cls-eedi
-cargo run --quiet --locked --features mqtt --example mqtt_read -- \
+cargo run --quiet --locked --features mqtt,aws-lc-rs --example mqtt_read -- \
   1883 clseedi/to-localdevice/demo clseedi/from-localdevice/demo --field measurements \
   | target/debug/cls-eedi meters
 ```

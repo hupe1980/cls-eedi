@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+Breaking: choose the TLS crypto provider.
+
+- New features `aws-lc-rs` and `ring`. `mqtt` and `eebus-pairing` need exactly one and no longer enable AWS-LC themselves. The build fails with no provider or with both.
+- Both transports use the selected provider and never install or read the rustls process default.
+- `CRYPTO_PROVIDER` names the compiled provider.
+- `--all-features` no longer builds. Name the features, for example `--features mqtt,eebus-pairing,ring`.
+
 ## 0.2.0
 
 Breaking changes for consumers embedding the crate.

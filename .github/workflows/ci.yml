@@ -15,9 +15,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.88 1.89 --profile minimal
       - name: Core and EEBUS on the declared rust-version
-        run: cargo +1.88 test --locked --features eebus-pairing
+        run: cargo +1.88 test --locked --features eebus-pairing,aws-lc-rs
       - name: MQTT on the rumqttc-v5-next floor
-        run: cargo +1.89 check --locked --features mqtt --all-targets
+        run: cargo +1.89 check --locked --features mqtt,ring --all-targets
   verify:
     runs-on: ubuntu-latest
     env:
@@ -30,24 +30,46 @@ jobs:
           persist-credentials: false
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Lint with each TLS crypto provider
+        run: |
+          for provider in aws-lc-rs ring; do
+            cargo clippy --locked --features "mqtt,eebus-pairing,$provider" --all-targets -- -D warnings
+          done
       - run: cargo test --locked --no-default-features
       - name: Verify optional transport and adapter independently
         run: |
-          cargo check --locked --features mqtt --all-targets
+          cargo check --locked --features mqtt,ring --all-targets
           cargo test --locked --features eebus
-          cargo check --locked --features eebus-pairing --all-targets
+          cargo check --locked --features eebus-pairing,ring --all-targets
           cargo tree --locked --no-default-features --edges normal --prefix none > "$RUNNER_TEMP/core-dependencies"
           if grep -Eq '^eebus v' "$RUNNER_TEMP/core-dependencies"; then exit 1; fi
           cargo tree --locked --features eebus --edges normal --prefix none > "$RUNNER_TEMP/adapter-dependencies"
           if grep -Eq '^(tokio|rumqttc-v5-next|rustls|aws-lc-rs) v' "$RUNNER_TEMP/adapter-dependencies"; then exit 1; fi
           # Cargo unifies features: cls-eedi must not switch on serde_json/arbitrary_precision for its consumers.
-          cargo tree --locked --all-features --edges normal,features --invert serde_json > "$RUNNER_TEMP/serde-json-features"
+          cargo tree --locked --features mqtt,eebus-pairing,aws-lc-rs --edges normal,features --invert serde_json > "$RUNNER_TEMP/serde-json-features"
           if grep -q 'arbitrary_precision' "$RUNNER_TEMP/serde-json-features"; then exit 1; fi
-      - run: cargo test --locked --all-features
+      - name: Verify each TLS crypto provider excludes the other
+        run: |
+          cargo tree --locked --features mqtt,eebus-pairing,ring --edges normal,features --prefix none > "$RUNNER_TEMP/ring"
+          if grep -Eqi 'aws[-_]lc' "$RUNNER_TEMP/ring"; then exit 1; fi
+          cargo tree --locked --features mqtt,eebus-pairing,aws-lc-rs --edges normal --prefix none > "$RUNNER_TEMP/aws-lc-rs"
+          if grep -Eq '^ring v' "$RUNNER_TEMP/aws-lc-rs"; then exit 1; fi
+          for features in ring aws-lc-rs eebus,ring; do
+            cargo tree --locked --features "$features" --edges normal --prefix none > "$RUNNER_TEMP/tls"
+            if grep -Eq '^(rustls|ring|aws-lc-rs) v' "$RUNNER_TEMP/tls"; then exit 1; fi
+          done
+      - name: Reject a missing or doubled TLS crypto provider
+        run: |
+          for features in mqtt eebus-pairing mqtt,aws-lc-rs,ring; do
+            if cargo check --locked --features "$features" 2> "$RUNNER_TEMP/provider"; then exit 1; fi
+            grep -q 'ring' "$RUNNER_TEMP/provider"
+            grep -q 'aws-lc' "$RUNNER_TEMP/provider"
+          done
+      - run: cargo test --locked --features mqtt,eebus-pairing,aws-lc-rs
+      - run: cargo test --locked --features mqtt,eebus-pairing,ring
       - name: Verify recovery across process termination
         run: python3 interop/restart/check.py
-      - run: cargo doc --locked --all-features --no-deps
+      - run: cargo doc --locked --features mqtt,eebus-pairing,aws-lc-rs --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Verify publishable contents
@@ -59,7 +81,7 @@ jobs:
           cargo package --locked
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           manifest="target/package/cls-eedi-$version/Cargo.toml"
-          cargo test --locked --all-features --manifest-path "$manifest"
+          cargo test --locked --features mqtt,eebus-pairing,aws-lc-rs --manifest-path "$manifest"
           for mode in complete missing; do
             set --
             if [[ "$mode" == missing ]]; then set -- --missing; fi

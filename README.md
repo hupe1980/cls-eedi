@@ -4,7 +4,7 @@ Rust components for KEO CLS.EEDI 1.2.0. A grid backend sends a power limit or a 
 
 ## Install
 
-Add the library with `cargo add cls-eedi`. It needs Rust 1.88, or 1.89 with `mqtt`. Install the CLI with `cargo install --locked cls-eedi` or `brew install hupe1980/tap/cls-eedi`.
+Add the library with `cargo add cls-eedi`. It needs Rust 1.88, or 1.89 with `mqtt`. `mqtt` and `eebus-pairing` also need exactly one TLS crypto provider, `aws-lc-rs` or `ring`: `cargo add cls-eedi -F mqtt,ring`. Install the CLI with `cargo install --locked cls-eedi` or `brew install hupe1980/tap/cls-eedi`.
 
 ## Run a local exchange
 
@@ -39,7 +39,7 @@ On the wire, the limit nests as `limits.power.active.consumption`. Decoding reje
 | Confirm a SHIP pairing | Enable `eebus-pairing` and pass the open equipment connection to `confirm_pairing` after the peer advertises its SHIP ID. |
 | Resume after a restart | Persist checkpoints before equipment dispatch and acknowledgement. Reconcile an uncertain operation against equipment before retrying. |
 
-The MQTT transport and EEBUS adapter can be enabled independently. The pairing helper adds the EEBUS runtime with the AWS-LC cryptography provider. Equipment acceptance, MQTT delivery and observed state are distinct events. [Routing](https://hupe1980.github.io/cls-eedi/guide/mqtt/) · [Equipment](https://hupe1980.github.io/cls-eedi/guide/equipment/) · [Metering](https://hupe1980.github.io/cls-eedi/guide/metering/) · [Recovery](https://hupe1980.github.io/cls-eedi/guide/recovery/)
+The MQTT transport and EEBUS adapter can be enabled independently. Choose the provider the rest of your build already uses; both transports share it, and `cls_eedi::CRYPTO_PROVIDER` names it at runtime. Equipment acceptance, MQTT delivery and observed state are distinct events. [Routing](https://hupe1980.github.io/cls-eedi/guide/mqtt/) · [Equipment](https://hupe1980.github.io/cls-eedi/guide/equipment/) · [Metering](https://hupe1980.github.io/cls-eedi/guide/metering/) · [Recovery](https://hupe1980.github.io/cls-eedi/guide/recovery/)
 
 ## Development
 

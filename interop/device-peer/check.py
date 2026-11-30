@@ -443,7 +443,7 @@ def check_desired_settings(port, driver):
 
 def main():
     driver = binary("--manifest-path", str(ROOT / "interop/device-peer/Cargo.toml"))
-    reader = binary("--features", "mqtt", "--example", "mqtt_read")
+    reader = binary("--features", "mqtt,aws-lc-rs", "--example", "mqtt_read")
     inspector = binary("--bin", "cls-eedi")
     with tempfile.TemporaryDirectory() as name:
         checkout = Path(name)

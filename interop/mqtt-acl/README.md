@@ -16,7 +16,7 @@ The terminal deny rule covers additional devices, broad filters and unauthorized
 scripts/check-mqtt.sh
 ```
 
-The script requires Cargo, Docker and OpenSSL. It creates ephemeral identities, mounts the ACL and server credentials into a pinned broker, and exposes only its TLS MQTT listener on a random loopback port. A separate anonymous broker runs the protocol-only tests. The ACL test supplies device A's valid certificate while claiming device B's client ID and the backend's username. It asserts that EMQX rejects both a B-specific and a fleet-wide telemetry subscription with SUBACK `NotAuthorized` and rejects a valid CLS.EEDI control to B with PUBACK `NotAuthorized`. In the same run, B receives its authorized backend read and returns a correlated meter observation. A receives its own subsequent message.
+The script requires Cargo, Docker and OpenSSL. It creates ephemeral identities, mounts the ACL and server credentials into a pinned broker, and exposes only its TLS MQTT listener on a random loopback port. A separate anonymous broker runs the protocol-only tests. The ACL test supplies device A's valid certificate while claiming device B's client ID and the backend's username. It asserts that EMQX rejects both a B-specific and a fleet-wide telemetry subscription with SUBACK `NotAuthorized` and rejects a valid CLS.EEDI control to B with PUBACK `NotAuthorized`. In the same run, B receives its authorized backend read and returns a correlated meter observation. A receives its own subsequent message. The tests run once with each TLS crypto provider.
 
 ## Configure an equivalent listener
 

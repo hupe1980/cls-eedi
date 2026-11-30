@@ -14,28 +14,34 @@ fmt:
         cargo fmt --manifest-path "$manifest"
     done
 
-# Check formatting and run strict Clippy on every Rust target.
+# Check formatting and run strict Clippy on every Rust target and provider.
 lint:
     #!/bin/sh
     set -eu
+    for provider in aws-lc-rs ring; do
+        cargo clippy --locked --features "mqtt,eebus-pairing,$provider" --all-targets -- -D warnings
+    done
     for manifest in Cargo.toml interop/*/Cargo.toml; do
         cargo fmt --manifest-path "$manifest" --check
-        cargo clippy --locked --manifest-path "$manifest" --all-features --all-targets -- -D warnings
+    done
+    for manifest in interop/*/Cargo.toml; do
+        cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
     done
 
 # Test the protocol core, optional features and in-memory EEBUS peers.
 test:
     cargo test --locked --no-default-features
-    cargo check --locked --features mqtt --all-targets
+    cargo check --locked --features mqtt,ring --all-targets
     cargo test --locked --features eebus
-    cargo check --locked --features eebus-pairing --all-targets
-    cargo test --locked --all-features
+    cargo check --locked --features eebus-pairing,ring --all-targets
+    cargo test --locked --features mqtt,eebus-pairing,aws-lc-rs
+    cargo test --locked --features mqtt,eebus-pairing,ring
     cargo test --locked --manifest-path interop/eebus/Cargo.toml
 
 # Build and test on the declared rust-version (1.88) and the mqtt floor (1.89).
 msrv:
-    cargo +1.88 test --locked --features eebus-pairing
-    cargo +1.89 check --locked --features mqtt --all-targets
+    cargo +1.88 test --locked --features eebus-pairing,aws-lc-rs
+    cargo +1.89 check --locked --features mqtt,ring --all-targets
 
 # Run lint and tests locally without a broker.
 check: lint test

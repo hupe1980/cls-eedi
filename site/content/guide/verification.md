@@ -7,8 +7,8 @@ weight = 6
 ## Verify an integration
 
 ```sh
-cargo test --locked --all-features
-cargo doc --locked --no-deps --all-features --open
+cargo test --locked --features mqtt,eebus-pairing,aws-lc-rs
+cargo doc --locked --no-deps --features mqtt,eebus-pairing,aws-lc-rs --open
 ```
 
 Record the device firmware, route assignments, MQTT settings, command and reply IDs, and elapsed time at readback when testing a peer. Redact meter identities and pairing credentials before sharing traces. Keep cross-vendor results attributable to the actual equipment tested. The stable wire profile is pinned to KEO 1.2.0. Experimental tariffs and schedules belong to a separate upstream revision. [KEO release](https://github.com/KEO-cls-eedi/specification/tree/1.2.0)

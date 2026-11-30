@@ -7,7 +7,7 @@ edition = "2021"
 [workspace]
 
 [dependencies]
-cls-eedi = { path = "../..", features = ["eebus", "eebus-pairing"] }
+cls-eedi = { path = "../..", features = ["eebus-pairing", "aws-lc-rs"] }
 eebus = { version = "=0.16.0", default-features = false, features = ["runtime", "aws-lc-rs", "pairing"] }
 
 [dev-dependencies]
