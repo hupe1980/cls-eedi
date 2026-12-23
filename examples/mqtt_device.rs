@@ -1,6 +1,6 @@
 //! Loopback-only simulated equipment for testing an independent backend.
 use cls_eedi::{
-    engine::{Clock, DeviceEvent, LocalDevice, Outcome},
+    engine::{Clock, ControlPath, DeviceEvent, LocalDevice, Outcome},
     transport::{
         mqtt::{Broker, Session, SessionEvent},
         Role, Routes, Target,
@@ -36,7 +36,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let broker = Broker::loopback(&id(), Ipv4Addr::LOCALHOST.into(), port)?;
     let mut session = Session::new(broker, Role::LocalDevice, routes, "simulated-equipment")?;
-    let mut device = LocalDevice::new(route, "simulated-equipment", false, 64);
+    let mut device = LocalDevice::new(
+        ControlPath::ControlBox,
+        route,
+        "simulated-equipment",
+        false,
+        64,
+    );
     let capabilities = device.capabilities(&id(), vec!["lpc".into()], now()?)?;
     loop {
         match session.poll(Duration::from_secs(1))? {

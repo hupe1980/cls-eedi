@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+Breaking: name the control path, get delivery evidence.
+
+- `LocalDevice::new` takes a `ControlPath` first: `ControlBox` or `Gateway`.
+- `LocalDevice::evidence` and `evidence_for` return one `Evidence` record per admitted power limit, with the same shape on both paths.
+- Device checkpoints use a new format. Settle pending operations before you upgrade; 0.3 checkpoints are refused.
+- Requires `serde_json` 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Uses `eebus` 0.19 and `rumqttc-v5-next` 0.35.
+- Releases carry a CycloneDX bill of materials.
+
 ## 0.3.0
 
 Breaking: choose the TLS crypto provider.

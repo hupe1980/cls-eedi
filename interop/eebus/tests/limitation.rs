@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cls_eedi::eebus::{Completion, LimitAdapter};
-use cls_eedi::engine::{Backend, BackendEvent, Clock, DeviceEvent, LocalDevice};
+use cls_eedi::engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice};
 use cls_eedi::wire::{Control, Limit, Message, Power};
 use eebus::model::{
     self, CmdClassifier, Datagram, DeviceType, EntityType, FeatureAddress, FeatureType, Function,
@@ -276,7 +276,7 @@ fn exchange_limit(direction: Direction, heartbeat: bool) {
     }
     let now = Clock::new(10_000, 0);
     let mut backend = Backend::new(route, "backend", 8);
-    let mut device = LocalDevice::new(route, "controller", true, 8);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, route, "controller", true, 8);
     device
         .capabilities("capabilities", vec![capability.into()], now)
         .unwrap();
@@ -393,7 +393,7 @@ fn production_request_on_consumption_only_peer_queues_no_write() {
     let (mut peer, mut guard) = Equipment::bound(lpc::DIRECTION, 4100.0);
     peer.read_limits(&mut guard);
     let mut backend = Backend::new("site", "backend", 8);
-    let mut local = LocalDevice::new("site", "controller", true, 8);
+    let mut local = LocalDevice::new(ControlPath::ControlBox, "site", "controller", true, 8);
     let now = Clock::new(100, 0);
     local
         .capabilities("capabilities", vec!["lpp".into()], now)
@@ -430,7 +430,7 @@ fn open_ended_replacement_withdraws_only_the_selected_deadline() {
     peer.actor.system_mut().on_heartbeat(Duration::ZERO);
     let limit_id = limitation::LIMIT_ID;
     let mut backend = Backend::new("pump", "backend", 8);
-    let mut local = LocalDevice::new("pump", "controller", true, 8);
+    let mut local = LocalDevice::new(ControlPath::ControlBox, "pump", "controller", true, 8);
     local
         .capabilities("caps", vec!["lpc".into()], Clock::new(1000, 0))
         .unwrap();
@@ -506,4 +506,43 @@ fn open_ended_replacement_withdraws_only_the_selected_deadline() {
             duration: None
         }
     );
+}
+
+#[test]
+fn one_limit_through_each_path_yields_evidence_differing_only_in_the_path() {
+    let evidence = |path, heartbeat| {
+        let (mut equipment, mut guard) = Equipment::bound(Direction::Consumption, 4200.0);
+        equipment.read_limits(&mut guard);
+        if heartbeat {
+            equipment.actor.system_mut().on_heartbeat(Duration::ZERO);
+        }
+        let mut backend = Backend::new("pump", "operator", 8);
+        let mut device = LocalDevice::new(path, "pump", "controller", true, 8);
+        let now = Clock::new(1000, 0);
+        device
+            .capabilities("caps", vec!["lpc".into()], now)
+            .unwrap();
+        let id = authorize(
+            &mut backend,
+            &mut device,
+            "pump",
+            "limit-1",
+            Direction::Consumption,
+            Limit::active(4200).lasting(60),
+            now,
+        );
+        equipment.apply(guard, &mut device, &id, now);
+        serde_json::to_value(device.evidence_for(&id).unwrap()).unwrap()
+    };
+    // The equipment refuses a limit without a heartbeat.
+    for (heartbeat, error_number) in [(true, 0), (false, 3)] {
+        let mut via_box = evidence(ControlPath::ControlBox, heartbeat);
+        let via_gateway = evidence(ControlPath::Gateway, heartbeat);
+        assert_eq!(via_box["path"], "controlBox");
+        assert_eq!(via_gateway["path"], "gateway");
+        assert_eq!(via_box["errorNumber"], error_number);
+        assert_ne!(via_box, via_gateway);
+        via_box["path"] = via_gateway["path"].clone();
+        assert_eq!(via_box, via_gateway);
+    }
 }

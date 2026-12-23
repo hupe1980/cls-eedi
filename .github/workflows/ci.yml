@@ -98,7 +98,7 @@ jobs:
           PYTHON
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-deny,cargo-cyclonedx
       - name: Check workflow definitions and formula renderer
         run: |
           go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
@@ -106,10 +106,10 @@ jobs:
           digest=$(sha256sum target/package/cls-eedi-*.crate | cut -d' ' -f1)
           packaging/homebrew/formula.sh 1.2.3 "$digest" | ruby -c
       - run: scripts/check-mqtt.sh --with-smgw
-      - name: Audit library and integration dependencies
-        run: |
-          cargo audit --deny warnings
-          for lock in interop/*/Cargo.lock; do cargo audit --no-fetch --deny warnings -f "$lock"; done
+      - name: Check advisories, licences and sources of every lock file
+        run: scripts/check-deny.sh
+      - name: Build the bill of materials
+        run: scripts/build-sbom.sh
       - name: Check standalone interoperability harnesses
         run: |
           for manifest in interop/*/Cargo.toml; do

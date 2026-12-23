@@ -1,6 +1,8 @@
 # cls-eedi
 
-Rust components for KEO CLS.EEDI 1.2.0. A grid backend sends a power limit or a state read to a local device. The local device applies the request to energy equipment and reports the outcome. The library implements both roles and includes a CLI for inspecting captured messages.
+KEO CLS.EEDI 1.2.0 for Rust. A grid backend sends a power limit, such as one under § 14a EnWG, or a state read to a local device. The local device runs in a control box or in the smart-meter gateway, applies the limit to EEBUS or other equipment and reports the outcome. The library implements both roles and includes a CLI for inspecting captured messages.
+
+[Documentation](https://hupe1980.github.io/cls-eedi/) · [API](https://docs.rs/cls-eedi) · [Status](https://hupe1980.github.io/cls-eedi/guide/status/)
 
 ## Install
 
@@ -16,7 +18,7 @@ cargo run --quiet --locked -- check < examples/read.json
 cargo run --quiet --locked -- meters < examples/meters.json
 ```
 
-The first command applies a 4,200 W consumption ceiling for one minute. A duplicate delivery reuses the acknowledgement. Ten seconds later, the backend reads 50 seconds remaining. The other commands validate a selective read and display the sample’s signed meter readings. [Getting started](https://hupe1980.github.io/cls-eedi/guide/getting-started/)
+The first command applies a 4,200 W consumption ceiling for one minute. It prints the evidence record. A duplicate delivery reuses the acknowledgement. Ten seconds later, the backend reads 50 seconds remaining. The other commands validate a selective read and display the sample’s signed meter readings. [Getting started](https://hupe1980.github.io/cls-eedi/guide/getting-started/)
 
 ## Send a limit
 
@@ -28,6 +30,17 @@ let bytes = Message::new("limit-1", "operator", control).encode()?;
 ```
 
 On the wire, the limit nests as `limits.power.active.consumption`. Decoding rejects a direction at any other level instead of reading it as no limit.
+
+## Prove that it arrived
+
+```rust
+let route = "site-7/heat-pump";
+let device = LocalDevice::new(ControlPath::Gateway, route, "gateway", true, 64);
+// After the exchange:
+let evidence = device.evidence_for("limit-1");
+```
+
+The record holds the limit, its arrival, dispatch and completion times and the equipment's answer. It has the same shape for a control box and for a gateway, and it survives a restart. [Delivery evidence](https://hupe1980.github.io/cls-eedi/guide/evidence/)
 
 ## Choose an integration
 
@@ -41,8 +54,14 @@ On the wire, the limit nests as `limits.power.active.consumption`. Decoding reje
 
 The MQTT transport and EEBUS adapter can be enabled independently. Choose the provider the rest of your build already uses; both transports share it, and `cls_eedi::CRYPTO_PROVIDER` names it at runtime. Equipment acceptance, MQTT delivery and observed state are distinct events. [Routing](https://hupe1980.github.io/cls-eedi/guide/mqtt/) · [Equipment](https://hupe1980.github.io/cls-eedi/guide/equipment/) · [Metering](https://hupe1980.github.io/cls-eedi/guide/metering/) · [Recovery](https://hupe1980.github.io/cls-eedi/guide/recovery/)
 
+## Status
+
+Proven with software peers: the KEO reference messages, EEBUS limits through both control paths, MQTT over mutual TLS through a simulated gateway, and recovery after a killed process. Not proven: real gateways, control boxes and equipment, and any certification. [What is proven, and how](https://hupe1980.github.io/cls-eedi/guide/status/)
+
+Report vulnerabilities through the [security policy](SECURITY.md).
+
 ## Development
 
-Run `just check` for lint and tests, `just broker` for Docker-backed gateway tests, or `just serve` to preview the guides and Rust API reference. [Verification guide](https://hupe1980.github.io/cls-eedi/guide/verification/)
+Run `just check` for lint, tests and the dependency policy, `just broker` for Docker-backed gateway tests, or `just serve` to preview the guides and Rust API reference. [Verification guide](https://hupe1980.github.io/cls-eedi/guide/verification/)
 
 Licensed under MIT or Apache-2.0 at your option.

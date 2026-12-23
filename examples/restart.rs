@@ -2,7 +2,9 @@
 //! The driver supplies a private, single-writer directory and kills this worker
 //! at two explicit boundaries. No network or physical equipment is involved.
 use cls_eedi::{
-    engine::{Backend, BackendEvent, Clock, DeviceEvent, EngineError, LocalDevice, Outcome},
+    engine::{
+        Backend, BackendEvent, Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome,
+    },
     wire::{Control, Limit, Message, Payload, Power},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -66,7 +68,7 @@ fn backend() -> Backend {
 }
 
 fn device() -> LocalDevice {
-    LocalDevice::new(ROUTE, "local-device", false, 8)
+    LocalDevice::new(ControlPath::ControlBox, ROUTE, "local-device", false, 8)
 }
 
 fn boundary(name: &str) -> Result<()> {

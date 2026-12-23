@@ -1,6 +1,8 @@
 //! Local trust replacement and the equipment's later, authenticated pairing result.
 use cls_eedi::{
-    engine::{Clock, DeviceEvent, EngineError, InstalledCertificate, LocalDevice, Outcome},
+    engine::{
+        Clock, ControlPath, DeviceEvent, EngineError, InstalledCertificate, LocalDevice, Outcome,
+    },
     wire::{Control, Message, Pairing, Payload, Read, TrustEntry},
 };
 
@@ -9,7 +11,7 @@ fn now(t: u64) -> Clock {
     Clock::new(100 + t as i64, t)
 }
 fn local() -> LocalDevice {
-    LocalDevice::new(ROUTE, "edge", false, 8)
+    LocalDevice::new(ControlPath::ControlBox, ROUTE, "edge", false, 8)
         .with_replay_window(2)
         .unwrap()
 }
@@ -211,7 +213,7 @@ fn sr_002_pairing_progress_preserves_original_credentials_and_rejects_stale_resu
 
 #[test]
 fn sr_003_subsequent_full_read_omits_trust_and_explicit_reads_get_code_two() {
-    let mut child = LocalDevice::new(ROUTE, "eebus-target", true, 0);
+    let mut child = LocalDevice::new(ControlPath::ControlBox, ROUTE, "eebus-target", true, 0);
     child
         .capabilities("available", vec!["lpc".into()], now(0))
         .unwrap();

@@ -7,10 +7,12 @@
 
 mod backend;
 mod device;
+mod evidence;
 mod observations;
 
 pub use backend::{Backend, BackendEvent};
 pub use device::{DeviceEvent, InstalledCertificate, LocalDevice, Outcome};
+pub use evidence::{ControlPath, Evidence};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{Control, Message, Payload, Power, State, WireError};

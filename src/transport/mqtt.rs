@@ -49,6 +49,8 @@ impl Broker {
         #[cfg(feature = "aws-lc-rs")]
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        // Deprecated for lacking post-quantum key exchange. The consumer chose `ring`.
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let config = ClientConfig::builder_with_provider(provider.into())
             .with_safe_default_protocol_versions()

@@ -1,6 +1,8 @@
 //! Application-level behaviour with an injected clock and an equipment acceptance boundary.
 use cls_eedi::{
-    engine::{Backend, BackendEvent, Clock, DeviceEvent, EngineError, LocalDevice, Outcome},
+    engine::{
+        Backend, BackendEvent, Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome,
+    },
     wire::{Ack, Control, Limit, Message, Meter, Notify, Payload, Power, Read, State, TrustEntry},
 };
 
@@ -24,7 +26,13 @@ fn message(id: &str, c: Control) -> Message {
     Message::new(id, "operator", c)
 }
 fn device(capacity: usize) -> LocalDevice {
-    let mut dev = LocalDevice::new("house", "controller", false, capacity);
+    let mut dev = LocalDevice::new(
+        ControlPath::ControlBox,
+        "house",
+        "controller",
+        false,
+        capacity,
+    );
     dev.capabilities("advert", vec!["lpc".to_owned(), "lpp".to_owned()], clock(0))
         .unwrap();
     dev
@@ -118,9 +126,11 @@ fn sr_003_recovery_preserves_uncertainty_and_elapsed_deadline() {
     let cmd = message("cmd", consumption(60));
     dev.receive("house", &cmd, "reply", clock(25)).unwrap();
     let pending = dev.checkpoint(clock(26)).unwrap();
-    assert!(LocalDevice::new("other", "controller", false, 3)
-        .restore(&pending, clock(27))
-        .is_err());
+    assert!(
+        LocalDevice::new(ControlPath::ControlBox, "other", "controller", false, 3)
+            .restore(&pending, clock(27))
+            .is_err()
+    );
     assert!(device(3).restore(&pending, Clock::new(1025, 0)).is_err());
     let mut restored = device(3).restore(&pending, Clock::new(1040, 0)).unwrap();
     assert_eq!(
@@ -192,7 +202,7 @@ fn sr_003_capacity_and_id_conflict_have_no_equipment_effect() {
 
 #[test]
 fn error_codes_and_ambiguous_concurrency_are_explicit() {
-    let mut dev = LocalDevice::new("child", "edge", true, 6);
+    let mut dev = LocalDevice::new(ControlPath::ControlBox, "child", "edge", true, 6);
     let cmd = message("unsupported", consumption(1));
     assert_eq!(
         code(&reply(dev.receive("child", &cmd, "x", clock(0)).unwrap())),

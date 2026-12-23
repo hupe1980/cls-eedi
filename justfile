@@ -43,8 +43,16 @@ msrv:
     cargo +1.88 test --locked --features eebus-pairing,aws-lc-rs
     cargo +1.89 check --locked --features mqtt,ring --all-targets
 
-# Run lint and tests locally without a broker.
-check: lint test
+# Check advisories, licences and sources of every lock file.
+deny:
+    scripts/check-deny.sh
+
+# Write the CycloneDX bill of materials next to the packaged crate.
+sbom:
+    scripts/build-sbom.sh
+
+# Run lint, tests and the dependency policy locally without a broker.
+check: lint test deny
 
 # Run a simulated power-limit exchange.
 demo:

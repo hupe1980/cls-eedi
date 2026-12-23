@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use cls_eedi::{
     eebus::{meter_snapshot, MeterProfile},
-    engine::{Backend, BackendEvent, Clock, DeviceEvent, LocalDevice},
+    engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice},
     metering::controllable_total_power,
     wire::{Measurement, Message, Meter, MeterPower, ScaledNumber},
 };
@@ -249,7 +249,7 @@ fn measured_sign_scale_source_phase_and_invalidation_reach_backend() {
         grid.unit.measurement_id(&energy)
     );
     let mut backend = Backend::new("site", "backend", 16);
-    let mut device = LocalDevice::new("site", "collector", false, 16);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "site", "collector", false, 16);
     let e = east.sample();
     let w = west.sample();
     assert_eq!(total(&e), Some(number(125125, -3)));

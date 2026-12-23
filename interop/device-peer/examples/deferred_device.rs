@@ -1,6 +1,6 @@
 //! A loopback equipment fixture. The test driver releases each write through stdin.
 use cls_eedi::{
-    engine::{Clock, DeviceEvent, LocalDevice, Outcome},
+    engine::{Clock, ControlPath, DeviceEvent, LocalDevice, Outcome},
     transport::{
         mqtt::{Broker, Session, SessionEvent},
         Role, Routes, Target,
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "clseedi/from-localdevice/overlap",
     )?;
     let mut link = Session::new(broker, Role::LocalDevice, routes, "equipment")?;
-    let mut device = LocalDevice::new("overlap", "equipment", false, 8);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "overlap", "equipment", false, 8);
     let clock = Clock::new(1_800_000_000, 0);
     let capabilities = device.capabilities("caps", vec!["lpc".into()], clock)?;
     let (tx, rx) = mpsc::channel();

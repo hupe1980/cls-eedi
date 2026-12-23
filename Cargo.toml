@@ -1,9 +1,11 @@
 [package]
 name = "cls-eedi"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Rust protocol engine for KEO CLS.EEDI grid-device messaging"
+description = "KEO CLS.EEDI for Rust: power limits, delivery evidence and metering between grid backends, control boxes, smart-meter gateways and EEBUS devices"
+keywords = ["eebus", "smart-meter", "smart-grid", "energy", "mqtt"]
+categories = ["network-programming", "command-line-utilities"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/cls-eedi"
 homepage = "https://hupe1980.github.io/cls-eedi/"
@@ -24,14 +26,15 @@ aws-lc-rs = ["rumqttc?/use-rustls-aws-lc", "eebus?/aws-lc-rs"]
 ring = ["rumqttc?/use-rustls-ring", "eebus?/ring"]
 
 [dependencies]
-eebus = { version = "0.16.0", default-features = false, optional = true }
+eebus = { version = "0.19", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# 1.0.157 fixes RUSTSEC-2026-0649, -0650 and -0659 for untrusted input.
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2"
 semver = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 tokio = { version = "1", features = ["net", "rt", "time"], optional = true }
-rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["stream", "use-rustls-no-provider"], optional = true }
+rumqttc = { package = "rumqttc-v5-next", version = "0.35", default-features = false, features = ["stream", "use-rustls-no-provider"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 sha2 = { version = "0.11", default-features = false }
 

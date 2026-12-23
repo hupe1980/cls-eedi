@@ -1,5 +1,6 @@
 use cls_eedi::engine::{
-    Backend, BackendEvent, Clock, DeviceEvent, InstalledCertificate, LocalDevice, Outcome,
+    Backend, BackendEvent, Clock, ControlPath, DeviceEvent, InstalledCertificate, LocalDevice,
+    Outcome,
 };
 use cls_eedi::wire::{Control, Message, TrustEntry};
 use eebus::cert::{self, CertParams};
@@ -170,7 +171,7 @@ fn certificate_and_direct_ski_replacement_rejection_and_removal() {
     let mut f = Fixture {
         peer: TrustStore::new(),
         backend: Backend::new("site", "backend", 16),
-        device: LocalDevice::new("site", "adapter", false, 16),
+        device: LocalDevice::new(ControlPath::ControlBox, "site", "adapter", false, 16),
     };
     let certificate = TrustEntry {
         certificate: Some(hex::encode_upper(identity.certificate_der())),

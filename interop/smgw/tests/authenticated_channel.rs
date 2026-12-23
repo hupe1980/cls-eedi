@@ -3,7 +3,7 @@
 mod pki;
 
 use cls_eedi::{
-    engine::{Backend, BackendEvent, Clock, DeviceEvent, LocalDevice},
+    engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice},
     transport::{
         mqtt::{Broker, Session, SessionEvent},
         Role, Routes, Target,
@@ -127,7 +127,7 @@ fn exchange(local_port: u16, broker_port: u16, cut: tokio::task::AbortHandle) ->
     let mut backend_link = session(Role::Backend, "backend", broker_port)?;
     let mut device_link = session(Role::LocalDevice, "device", local_port)?;
     let mut backend = Backend::new("local", "backend", 8);
-    let mut device = LocalDevice::new("local", "device", false, 8);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "local", "device", false, 8);
     let now = Clock::new(1000, 0);
     let deadline = Instant::now() + SETUP;
     let mut sent = false;

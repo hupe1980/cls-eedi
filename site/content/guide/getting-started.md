@@ -42,6 +42,6 @@ The library flattens `limits.power.active.consumption` to `limits.consumption`. 
 cargo run --example roundtrip
 ```
 
-The example sends a consumption ceiling to a simulated local device, records equipment acceptance and reads back the remaining duration. In a real integration, authorize the target before passing a control to the device engine. Supply the equipment outcome only when the adapter knows it. Reconcile uncertain writes on restart before dispatching them again.
+The example sends a consumption ceiling to a simulated local device, records equipment acceptance, prints the [evidence record](../evidence/) and reads back the remaining duration. In a real integration, authorize the target before passing a control to the device engine. Supply the equipment outcome only when the adapter knows it. Reconcile uncertain writes on restart before dispatching them again.
 
 The simulated device accepts 4,200 W for 60 seconds. At second 10, a duplicate delivery reuses the acknowledgement and readback reports 50 seconds remaining.

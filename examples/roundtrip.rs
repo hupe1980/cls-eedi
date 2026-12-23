@@ -1,6 +1,6 @@
 //! A backend, simulated equipment acceptance and a selective read over encoded JSON.
 use cls_eedi::{
-    engine::{Backend, BackendEvent, Clock, DeviceEvent, LocalDevice, Outcome},
+    engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice, Outcome},
     wire::{Control, Limit, Message, Power},
 };
 use std::error::Error;
@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let receipt = Clock::new(1_800_000_000, 0);
     let later = Clock::new(1_800_000_010, 10);
     let mut backend = Backend::new(route, "operator", 16);
-    let mut device = LocalDevice::new(route, "meter-room", false, 16);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, route, "meter-room", false, 16);
     device.capabilities("capabilities-1", vec!["lpc".into()], receipt)?;
 
     let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
@@ -45,6 +45,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !matches!(duplicate, DeviceEvent::Reply(_)) {
         return Err("expected a cached reply to the redelivery".into());
     }
+    let evidence = device.evidence_for("limit-1").ok_or("missing evidence")?;
+    println!("{}", serde_json::to_string_pretty(&evidence)?);
     let read = backend.read("read-1", vec!["limits".into()])?;
     let DeviceEvent::Reply(state) = device.receive(route, &read, "state-1", later)? else {
         return Err("expected a state reply".into());

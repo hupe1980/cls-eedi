@@ -40,7 +40,7 @@ where
 
 impl Checkpoint {
     fn validate(&self, expected: &Provisioning) -> Result<(), EngineError> {
-        if self.version != 4
+        if self.version != 5
             || &self.provisioning != expected
             || self.ledger.len() > expected.capacity
             || self.last_utc < 0
@@ -101,13 +101,27 @@ impl Checkpoint {
 
         let mut occupied = [false; 4];
         for (id, entry) in &self.ledger {
-            if entry.received > self.last_tick {
+            let times = [
+                Some(entry.received_at),
+                entry.dispatched_at,
+                entry.completed_at,
+                Some(self.last_utc),
+            ];
+            if entry.received > self.last_tick
+                || entry.received_at < 0
+                || !times.into_iter().flatten().is_sorted()
+                || entry.finished.is_some() != entry.completed_at.is_some()
+            {
                 return Err(EngineError::Checkpoint);
             }
             match (&entry.execution, entry.finished) {
-                (Execution::Done(0 | 2 | 3 | 4), Some(finished))
-                    if (entry.received..=self.last_tick).contains(&finished) =>
+                (Execution::Done { code, limits }, Some(finished))
+                    if matches!(code, 0 | 2 | 3 | 4)
+                        && (entry.received..=self.last_tick).contains(&finished) =>
                 {
+                    if let Some(limits) = limits {
+                        validate(Message::new(id, "", Control::limits(limits.clone())))?;
+                    }
                     if !entry.related {
                         ack(&expected.source, id, 0).map_err(|_| EngineError::Checkpoint)?;
                     }
@@ -155,7 +169,7 @@ impl LocalDevice {
     }
 
     /// Resume from an application-controlled checkpoint using externally provisioned identity,
-    /// target kind, capacity and replay window. Use a fresh engine and synchronized UTC.
+    /// control path, target kind, capacity and replay window. Use a fresh engine and synchronized UTC.
     /// Commit checkpoints atomically with one writer per route and protect them against rollback.
     /// Recovered pending operations remain blocked from dispatch until equipment confirms their outcome.
     pub fn restore(mut self, bytes: &[u8], now: Clock) -> Result<Self, EngineError> {

@@ -6,6 +6,10 @@
 //! Use [`metering`] to sum signed active power across provisioned devices.
 //! Enable `eebus-pairing` to confirm commissioning from an authenticated SHIP session.
 //!
+//! A local device runs in a control box or in the smart-meter gateway. Either way,
+//! [`engine::LocalDevice::evidence`] shows which power limits arrived and how the
+//! equipment answered.
+//!
 //! `mqtt` and `eebus-pairing` need exactly one TLS crypto provider: `aws-lc-rs`
 //! or `ring`. Both transports use it, and neither installs or reads the rustls
 //! process default.

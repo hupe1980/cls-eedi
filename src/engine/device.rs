@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::wire::{Meter, Read, TrustEntry};
+use crate::wire::{Limit, Meter, Read, TrustEntry};
 
 /// Effects produced by the local role.
 pub enum DeviceEvent {
@@ -43,7 +43,11 @@ enum Execution {
         #[serde(skip)]
         reconcile: bool,
     },
-    Done(u64),
+    Done {
+        code: u64,
+        // The rest of the control can hold pairing secrets.
+        limits: Option<Power<Limit>>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,12 +57,16 @@ struct Entry {
     related: bool,
     received: u64,
     finished: Option<u64>,
+    received_at: i64,
+    dispatched_at: Option<i64>,
+    completed_at: Option<i64>,
     execution: Execution,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Provisioning {
+    path: ControlPath,
     route: String,
     source: String,
     subsequent: bool,
@@ -95,6 +103,7 @@ pub struct LocalDevice {
 impl LocalDevice {
     /// Create an engine with a 24-hour replay window and a hard entry/meter capacity.
     pub fn new(
+        path: ControlPath,
         route: impl Into<String>,
         source: impl Into<String>,
         subsequent: bool,
@@ -102,8 +111,9 @@ impl LocalDevice {
     ) -> Self {
         Self {
             journal: Checkpoint {
-                version: 4,
+                version: 5,
                 provisioning: Provisioning {
+                    path,
                     route: route.into(),
                     source: source.into(),
                     subsequent,
@@ -159,8 +169,40 @@ impl LocalDevice {
             .iter()
             .filter_map(|(id, e)| match &e.execution {
                 Execution::Pending { command, .. } => Some((id.as_str(), command)),
-                Execution::Done(_) => None,
+                Execution::Done { .. } => None,
             })
+    }
+
+    /// Evidence for every admitted power limit in the replay window, ordered by request ID.
+    /// Export completed records before the window drops them. Duplicates add no record.
+    pub fn evidence(&self) -> impl Iterator<Item = Evidence> + '_ {
+        self.journal
+            .ledger
+            .iter()
+            .filter_map(|(id, entry)| self.record(id, entry))
+    }
+
+    /// Evidence for one admitted power limit.
+    pub fn evidence_for(&self, request_id: &str) -> Option<Evidence> {
+        self.record(request_id, self.journal.ledger.get(request_id)?)
+    }
+
+    fn record(&self, id: &str, entry: &Entry) -> Option<Evidence> {
+        let (limits, error_number) = match &entry.execution {
+            Execution::Pending { command, .. } => (&command.limits, None),
+            Execution::Done { code, limits } => (limits, Some(*code)),
+        };
+        let limits = limits.clone()?;
+        Some(Evidence {
+            path: self.journal.provisioning.path,
+            route: self.journal.provisioning.route.clone(),
+            request_id: id.to_owned(),
+            limits,
+            received_at: entry.received_at,
+            dispatched_at: entry.dispatched_at,
+            completed_at: entry.completed_at,
+            error_number,
+        })
     }
 
     /// Recalculate a queued operation immediately before its **first** equipment write.
@@ -192,6 +234,7 @@ impl LocalDevice {
         let mut command = command.clone();
         deadlines.apply(&mut command.limits, elapsed);
         *reconcile = true;
+        entry.dispatched_at = Some(now.unix_seconds);
         Ok(Some(command))
     }
 
@@ -405,7 +448,7 @@ impl LocalDevice {
                 return Err(EngineError::IdConflict);
             }
             return match prior.execution {
-                Execution::Done(code) if !related => Ok(DeviceEvent::Reply(Box::new(ack(
+                Execution::Done { code, .. } if !related => Ok(DeviceEvent::Reply(Box::new(ack(
                     &self.journal.provisioning.source,
                     &message.id,
                     code,
@@ -465,12 +508,18 @@ impl LocalDevice {
                 related,
                 received: elapsed,
                 finished: error.map(|_| elapsed),
+                received_at: now.unix_seconds,
+                dispatched_at: None,
+                completed_at: error.map(|_| now.unix_seconds),
                 execution: error.map_or_else(
                     || Execution::Pending {
                         command: control.clone(),
                         reconcile: false,
                     },
-                    Execution::Done,
+                    |code| Execution::Done {
+                        code,
+                        limits: control.limits.clone(),
+                    },
                 ),
             },
         );
@@ -559,8 +608,13 @@ impl LocalDevice {
             .ledger
             .get_mut(request_id)
             .expect("entry was just inspected");
-        entry.execution = Execution::Done(code);
+        let limits = match &mut entry.execution {
+            Execution::Pending { command, .. } => command.limits.take(),
+            Execution::Done { .. } => None,
+        };
+        entry.execution = Execution::Done { code, limits };
         entry.finished = Some(elapsed);
+        entry.completed_at = Some(now.unix_seconds);
         Ok(reply)
     }
 }

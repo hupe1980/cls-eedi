@@ -1,5 +1,5 @@
 base_url = "https://hupe1980.github.io/cls-eedi"
 title = "cls-eedi"
-description = "Rust developer guide for grid backends and local devices using CLS.EEDI."
+description = "KEO CLS.EEDI for Rust: power limits, delivery evidence and metering between grid backends, control boxes, smart-meter gateways and EEBUS devices."
 minify_html = true
 generate_sitemap = true

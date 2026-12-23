@@ -1,4 +1,20 @@
 +++
 title = "CLS.EEDI for Rust"
-description = "Build Rust backends and local devices for KEO CLS.EEDI 1.2.0. Exchange grid controls, inspect signed meter readings and reconcile equipment acknowledgements."
+description = "Rust library for KEO CLS.EEDI 1.2.0: send § 14a power limits through a control box or smart-meter gateway to EEBUS devices, prove delivery and read meters."
+
+[[extra.faq]]
+q = "What is CLS.EEDI?"
+a = "CLS.EEDI is an open JSON-over-MQTT protocol published by KEO. A grid backend uses it to send power limits to local energy devices and to read their state and meters."
+
+[[extra.faq]]
+q = "Does it work without a control box?"
+a = "Yes. The local-device role runs in a control box or in the smart-meter gateway itself. Both use the same API and give the same evidence record. It is tested with software peers, not with a certified gateway."
+
+[[extra.faq]]
+q = "How do I show that a § 14a power limit arrived?"
+a = "The local device keeps one record per limit with its arrival, dispatch and completion times and the equipment's answer. The records survive a restart and export as JSON."
+
+[[extra.faq]]
+q = "Which devices can it control?"
+a = "EEBUS devices that support LPC or LPP, such as heat pumps, wallboxes and inverters, through the eebus feature. For relay contacts or other interfaces you supply the equipment adapter."
 +++

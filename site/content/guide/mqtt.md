@@ -1,6 +1,6 @@
 +++
 title = "MQTT and routing"
-description = "Provision per-device topics, enforce broker permissions and read state over MQTT 5."
+description = "Provision CLS.EEDI topics per device, enforce broker permissions and read state over MQTT 5 with mutual TLS."
 weight = 2
 +++
 
@@ -8,7 +8,7 @@ weight = 2
 
 Provision a pair of directional base topics for each local device. Bind identities to those topics in the broker ACLs and supply the trusted broker certificate configuration to the client. Subsequent devices use an escaped SHIP ID in the final topic level. Assign backend and local-device roles consistently on both ends.
 
-Enable `mqtt` with one TLS crypto provider, `aws-lc-rs` or `ring`. Pick the one the rest of the binary uses. The client builds its TLS configuration from that provider and leaves the rustls process default untouched.
+Enable `mqtt` with one TLS crypto provider, `aws-lc-rs` or `ring`. Pick the one the rest of the binary uses. The client builds its TLS configuration from that provider and leaves the rustls process default untouched. rustls deprecates its `ring` provider because it lacks post-quantum key exchange, so prefer `aws-lc-rs` unless your build needs `ring`.
 
 Retained online presence includes the connection timestamp. The offline will omits it because a broker cannot know the failure time when a device connects. A broker delivery receipt confirms transfer. Equipment acceptance is reported by a correlated CLS.EEDI acknowledgement.
 

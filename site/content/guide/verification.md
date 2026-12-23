@@ -1,7 +1,7 @@
 +++
 title = "Interoperability and verification"
-description = "Reproduce software peer exchanges, validate reference messages and measure codec performance."
-weight = 6
+description = "Run the CLS.EEDI, EEBUS and MQTT peer checks, validate the KEO reference messages and measure codec performance."
+weight = 7
 +++
 
 ## Verify an integration
@@ -23,7 +23,7 @@ The same suite uses a Python device fixture to request desired controls from the
 
 ## Exercise the equipment and gateway adapters
 
-The EEBUS harness checks limit acceptance, refusal and expiry on software peers. The smart-meter gateway harness carries MQTT across two authenticated TLS connections and verifies the broker’s offline notification after a channel cut.
+The EEBUS harness checks limit acceptance, refusal and expiry on software peers, and compares the [evidence](../evidence/) of both control paths. The smart-meter gateway harness carries MQTT across two authenticated TLS connections and verifies the broker’s offline notification after a channel cut.
 
 ```sh
 cargo test --locked --manifest-path interop/eebus/Cargo.toml

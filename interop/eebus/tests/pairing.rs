@@ -2,7 +2,9 @@
 //! opens a mutually authenticated SHIP session, then reports the manager's SKI.
 use cls_eedi::{
     eebus::confirm_pairing,
-    engine::{Backend, BackendEvent, Clock, DeviceEvent, EngineError, LocalDevice, Outcome},
+    engine::{
+        Backend, BackendEvent, Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome,
+    },
     wire::{Control, Message, Pairing, TrustEntry},
 };
 use eebus::{
@@ -215,7 +217,7 @@ async fn signed_discovery_through_authenticated_ship_to_backend_readback() {
     tls::random(&mut secret).unwrap();
     let mut site = Site {
         backend: Backend::new("site", "backend", 8),
-        device: LocalDevice::new("site", "control-unit", false, 8),
+        device: LocalDevice::new(ControlPath::ControlBox, "site", "control-unit", false, 8),
         tick: 0,
     };
     let (pair, revision) = site.replace(Pairing {

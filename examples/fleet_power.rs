@@ -1,6 +1,6 @@
 //! Publish a controllable meter from one synchronized sample of two disjoint loads.
 use cls_eedi::{
-    engine::{Clock, LocalDevice},
+    engine::{Clock, ControlPath, LocalDevice},
     metering::controllable_total_power,
     wire::{Measurement, Message, Meter, MeterPower, ScaledNumber},
 };
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         ..Default::default()
     };
-    let mut device = LocalDevice::new("site", "collector", false, 8);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "site", "collector", false, 8);
     device.observe_meters(vec![aggregate])?;
     let state = device.snapshot(Clock::new(1_800_000_000, 0))?;
     let envelope = Message::new("fleet-snapshot", "collector", state);

@@ -1,10 +1,10 @@
 //! Checkpoint recovery against a newly provisioned engine and an independently sampled clock.
-use cls_eedi::engine::{Clock, DeviceEvent, EngineError, LocalDevice, Outcome};
+use cls_eedi::engine::{Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome};
 use cls_eedi::wire::{Ack, Control, Limit, Message, Meter, Pairing, Payload, Power, TrustEntry};
 use serde_json::{json, Value};
 
 fn provision() -> LocalDevice {
-    LocalDevice::new("site/pump", "edge", false, 4)
+    LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", false, 4)
         .with_replay_window(10)
         .unwrap()
 }
@@ -47,10 +47,16 @@ fn pending() -> LocalDevice {
 fn sr_002_restore_uses_current_policy_and_requires_equipment_reconciliation() {
     let bytes = pending().checkpoint(now(2)).unwrap();
     for mismatched in [
-        LocalDevice::new("site/battery", "edge", false, 4),
-        LocalDevice::new("site/pump", "another-source", false, 4),
-        LocalDevice::new("site/pump", "edge", true, 4),
-        LocalDevice::new("site/pump", "edge", false, 3),
+        LocalDevice::new(ControlPath::ControlBox, "site/battery", "edge", false, 4),
+        LocalDevice::new(
+            ControlPath::ControlBox,
+            "site/pump",
+            "another-source",
+            false,
+            4,
+        ),
+        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", true, 4),
+        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", false, 3),
     ] {
         assert!(matches!(
             mismatched
@@ -61,7 +67,8 @@ fn sr_002_restore_uses_current_policy_and_requires_equipment_reconciliation() {
         ));
     }
     assert!(matches!(
-        LocalDevice::new("site/pump", "edge", false, 4).restore(&bytes, now(4)),
+        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", false, 4)
+            .restore(&bytes, now(4)),
         Err(EngineError::Checkpoint)
     ));
     let restart = Clock::new(506, 0);
@@ -228,7 +235,7 @@ fn corrupt_ledgers_semantic_state_and_impossible_deadlines_fail_closed() {
 
 #[test]
 fn state_observations_remain_transactional_when_combined_snapshot_exceeds_wire_budget() {
-    let mut d = LocalDevice::new("site", "edge", false, 256);
+    let mut d = LocalDevice::new(ControlPath::ControlBox, "site", "edge", false, 256);
     let trust = TrustEntry {
         ship_pairing_service: Some(Pairing {
             for_id: "d".repeat(230_000),
@@ -248,7 +255,7 @@ fn state_observations_remain_transactional_when_combined_snapshot_exceeds_wire_b
         .collect();
     assert!(d.observe_meters(meters).is_err());
     let bytes = d.checkpoint(now(0)).unwrap();
-    let mut recovered = LocalDevice::new("site", "edge", false, 256)
+    let mut recovered = LocalDevice::new(ControlPath::ControlBox, "site", "edge", false, 256)
         .restore(&bytes, now(0))
         .unwrap();
     let state = recovered.snapshot(now(0)).unwrap();

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if page %}{% set entry = page %}{% set root = "../../" %}{% elif section.path == "/" %}{% set entry = section %}{% set root = "./" %}{% else %}{% set entry = section %}{% set root = "../" %}{% endif %}
-{% if entry.path == "/" %}{% set title = "CLS.EEDI for Rust | Grid controls and metering" %}{% else %}{% set title = entry.title ~ " | cls-eedi" %}{% endif %}
+{% if entry.path == "/" %}{% set title = "CLS.EEDI for Rust | § 14a power limits over EEBUS and MQTT" %}{% else %}{% set title = entry.title ~ " | cls-eedi" %}{% endif %}
 <title>{{ title }}</title>
 <meta name="description" content="{{ entry.description }}">
 <link rel="canonical" href="{{ entry.permalink | safe }}">
@@ -15,7 +15,16 @@
 <meta property="og:site_name" content="cls-eedi">
 <meta name="twitter:card" content="summary">
 <meta name="theme-color" content="#102925">
+<link rel="icon" href="{{ root }}favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="{{ root }}guide.css">
+<script type="application/ld+json">
+{% if page %}{"@context":"https://schema.org","@graph":[
+{"@type":"TechArticle","headline":{{ page.title | json_encode | safe }},"description":{{ page.description | json_encode | safe }},"url":{{ page.permalink | json_encode | safe }},"inLanguage":"en","isPartOf":{"@type":"WebSite","name":"cls-eedi","url":"{{ config.base_url | safe }}/"}},
+{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"cls-eedi","item":"{{ config.base_url | safe }}/"},{"@type":"ListItem","position":2,"name":"Documentation","item":"{{ config.base_url | safe }}/guide/"},{"@type":"ListItem","position":3,"name":{{ page.title | json_encode | safe }}}]}]}
+{% else %}{"@context":"https://schema.org","@graph":[
+{"@type":"SoftwareSourceCode","name":"cls-eedi","description":{{ config.description | json_encode | safe }},"url":"{{ config.base_url | safe }}/","codeRepository":"https://github.com/hupe1980/cls-eedi","programmingLanguage":"Rust","license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],"keywords":"CLS.EEDI, EEBUS, § 14a EnWG, Steuerbox, Smart-Meter-Gateway, LPC, LPP, MQTT, Rust"}
+{% if section.extra.faq %},{"@type":"FAQPage","mainEntity":[{% for f in section.extra.faq %}{"@type":"Question","name":{{ f.q | json_encode | safe }},"acceptedAnswer":{"@type":"Answer","text":{{ f.a | json_encode | safe }}}}{% if not loop.last %},{% endif %}{% endfor %}]}{% endif %}]}
+{% endif %}</script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>

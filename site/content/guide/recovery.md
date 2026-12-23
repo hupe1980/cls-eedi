@@ -1,14 +1,14 @@
 +++
 title = "Recovery and deployment"
 description = "Persist commands and equipment outcomes, reconcile interrupted writes and choose per-target policies."
-weight = 5
+weight = 6
 +++
 
 ## Recover an uncertain write
 
 When `DeviceEvent::Apply` returns a pending ID, checkpoint before dispatch. For a custom adapter, call `control_for_dispatch` once immediately before the equipment write. The EEBUS adapter performs this step inside `dispatch`. It returns the remaining lifetime, reports expiry, or identifies an operation awaiting reconciliation. Checkpoint again after recording the equipment result and before publishing the acknowledgement. Store checkpoint bytes atomically in application-controlled storage with access restricted to the service identity. Pairing credentials can be present in a checkpoint.
 
-On restart, create a fresh engine with the configured route, source, target kind, capacity and replay window. Call its `restore` method with synchronized UTC and the new process's monotonic clock. Recovery validates that the saved policy matches the provisioned engine. Inspect each pending operation against the equipment. Mark a known result accepted or rejected, and leave an uncertain result pending. Configure the replay window to cover the deployment's delivery and retry horizon. Exhausting capacity stops admission, which keeps earlier outcomes available for reconciliation.
+On restart, create a fresh engine with the configured control path, route, source, target kind, capacity and replay window. Call its `restore` method with synchronized UTC and the new process's monotonic clock. Recovery validates that the saved policy matches the provisioned engine. Inspect each pending operation against the equipment. Mark a known result accepted or rejected, and leave an uncertain result pending. Configure the replay window to cover the deployment's delivery and retry horizon. Exhausting capacity stops admission, which keeps earlier outcomes available for reconciliation.
 
 ## Recover a backend with an outstanding control
 

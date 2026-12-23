@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use cls_eedi::{
     eebus::{AdapterError, LimitAdapter},
-    engine::{Clock, EngineError, LocalDevice},
+    engine::{Clock, ControlPath, EngineError, LocalDevice},
     wire::{Control, Limit, Message, Payload, Power},
 };
 use eebus::{
@@ -121,7 +121,7 @@ fn desc() -> CmdData {
 }
 
 fn device(active: bool, watts: i64) -> LocalDevice {
-    let mut device = LocalDevice::new("inverter", "controller", true, 8);
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "inverter", "controller", true, 8);
     device
         .capabilities("caps", vec!["lpp".into()], clock(0))
         .unwrap();
@@ -339,7 +339,7 @@ fn inactive_timed_write_and_state_share_deadline_across_restart() {
         .unwrap();
     drop(adapter);
     let bytes = local.checkpoint(clock(8)).unwrap();
-    let mut resumed = LocalDevice::new("inverter", "controller", true, 8)
+    let mut resumed = LocalDevice::new(ControlPath::ControlBox, "inverter", "controller", true, 8)
         .restore(&bytes, Clock::new(1010, 0))
         .unwrap();
     for (utc, expected) in [(1010, Some(20)), (1030, None)] {
