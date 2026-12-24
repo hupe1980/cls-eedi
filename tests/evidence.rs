@@ -1,7 +1,7 @@
 use cls_eedi::engine::{
     Clock, ControlPath, DeviceEvent, EngineError, Evidence, LocalDevice, Outcome,
 };
-use cls_eedi::wire::{Control, Limit, Message, Pairing, Power, TrustEntry};
+use cls_eedi::wire::{Control, Limit, Message, Notify, Pairing, Power, TrustEntry};
 use serde_json::{json, Value};
 
 const ROUTE: &str = "pump";
@@ -34,7 +34,7 @@ fn each_step_adds_only_what_is_known() {
     let mut d = device(ControlPath::Gateway);
     receive(&mut d, &limit("a", 60), 1);
     let mut expected = json!({
-        "path": "gateway", "route": ROUTE, "requestId": "a", "receivedAt": 1001,
+        "path": "gateway", "route": ROUTE, "sequence": 1, "requestId": "a", "receivedAt": 1001,
         "limits": {"consumption": {"value": 4200, "active": true, "duration": 60}},
     });
     assert_eq!(record(&d, "a"), expected);
@@ -94,6 +94,7 @@ fn credentials_stay_out_of_evidence_and_completed_entries() {
     let mut d = device(ControlPath::ControlBox);
     d.read_control("read").unwrap();
     let mut control = Control::limits(Power::consumption(Limit::active(4200)));
+    control.failsafes = Some(Power::consumption(3000));
     control.trust = Some(vec![TrustEntry {
         ship_pairing_service: Some(Pairing {
             for_id: "manager".into(),
@@ -107,9 +108,17 @@ fn credentials_stay_out_of_evidence_and_completed_entries() {
     receive(&mut d, &reply, 0);
     assert!(!record(&d, "a").to_string().contains(&secret));
     d.complete("a", Outcome::Accepted, at(1)).unwrap();
-    assert!(!record(&d, "a").to_string().contains(&secret));
+    let evidence = record(&d, "a");
+    assert!(!evidence.to_string().contains(&secret));
+    assert_eq!(evidence["limits"]["consumption"]["value"], 4200);
+    assert_eq!(evidence["failsafes"]["consumption"], 3000);
+    assert_eq!(d.evidence().count(), 1);
     let journal: Value = serde_json::from_slice(&d.checkpoint(at(1)).unwrap()).unwrap();
     assert!(!journal["ledger"].to_string().contains(&secret));
+    let restored = device_for_restore(ControlPath::ControlBox)
+        .restore(&d.checkpoint(at(1)).unwrap(), at(1))
+        .unwrap();
+    assert_eq!(record(&restored, "a"), evidence);
 }
 
 #[test]
@@ -153,6 +162,165 @@ fn evidence_survives_a_restart_unchanged() {
         );
     }
 }
+
+#[test]
+fn the_last_accepted_record_is_the_held_limit_within_one_second() {
+    // Four controls, each consumption or production, accepted or rejected.
+    for case in 0..4_u32.pow(4) {
+        let mut d = LocalDevice::new(ControlPath::Gateway, ROUTE, "edge", false, 8);
+        d.capabilities("caps", vec!["lpc".into(), "lpp".into()], at(0))
+            .unwrap();
+        for step in 0..4 {
+            let bits = case >> (2 * step);
+            let limit = Limit::active(1000 + i64::from(step));
+            let limits = if bits & 1 == 0 {
+                Power::consumption(limit)
+            } else {
+                Power::production(limit)
+            };
+            // IDs sort against arrival.
+            let id = format!("r{}", 9 - step);
+            let message = Message::new(&id, "operator", Control::limits(limits));
+            receive(&mut d, &message, 0);
+            assert_eq!(record(&d, &id)["sequence"], step + 1, "while pending");
+            let outcome = if bits & 2 == 0 {
+                Outcome::Accepted
+            } else {
+                Outcome::Rejected
+            };
+            d.complete(&id, outcome, at(0)).unwrap();
+        }
+        let mut last = [None, None];
+        for (i, e) in d.evidence().enumerate() {
+            assert_eq!(e.sequence, i as u64 + 1);
+            let limits = e.limits.filter(|_| e.error_number == Some(0));
+            if let Some(Power {
+                consumption,
+                production,
+            }) = limits
+            {
+                last = [
+                    consumption.or(last[0].take()),
+                    production.or(last[1].take()),
+                ];
+            }
+        }
+        let held = d.snapshot(at(0)).unwrap().limits;
+        let held = held.map_or([None, None], |p| [p.consumption, p.production]);
+        assert_eq!(last, held, "case {case}");
+    }
+}
+
+#[test]
+fn only_records_use_up_a_number() {
+    let mut d = device(ControlPath::ControlBox);
+    let notify = |id: &str| {
+        let control = Control {
+            notify: Some(Notify::default()),
+            ..Control::default()
+        };
+        Message::new(id, "operator", control)
+    };
+    let failsafe = |id: &str| {
+        let control = Control::failsafes(Power::consumption(3000));
+        Message::new(id, "operator", control)
+    };
+    receive(&mut d, &notify("n1"), 0);
+    d.complete("n1", Outcome::Accepted, at(0)).unwrap();
+    receive(&mut d, &limit("z", 60), 0);
+    receive(&mut d, &limit("z", 60), 0);
+    for _ in 0..2 {
+        assert!(matches!(
+            d.receive(ROUTE, &failsafe("full"), "reply", at(0)),
+            Err(EngineError::Capacity)
+        ));
+    }
+    d.complete("z", Outcome::Accepted, at(1)).unwrap();
+    assert_eq!(record(&d, "z")["sequence"], 1);
+    // Both entries leave with the replay window. The count goes on.
+    receive(&mut d, &failsafe("f"), 101);
+    let numbers: Vec<_> = d
+        .evidence()
+        .map(|e| (e.sequence, e.request_id, e.failsafes))
+        .collect();
+    assert_eq!(numbers, [(2, "f".into(), Some(Power::consumption(3000)))]);
+}
+
+#[test]
+fn failsafe_settings_leave_a_record() {
+    let mut d = device(ControlPath::ControlBox);
+    for (second, id, outcome, error_number) in [
+        (1, "a", Outcome::Accepted, 0),
+        (2, "b", Outcome::Rejected, 3),
+    ] {
+        let control = Control::failsafes(Power::consumption(3000));
+        receive(&mut d, &Message::new(id, "operator", control), second);
+        d.control_for_dispatch(id, at(second)).unwrap().unwrap();
+        d.complete(id, outcome, at(second)).unwrap();
+        let evidence = record(&d, id);
+        assert_eq!(evidence["failsafes"], json!({"consumption": 3000}));
+        assert_eq!(evidence["dispatchedAt"], 1000 + second);
+        assert_eq!(evidence["errorNumber"], error_number);
+        assert!(evidence.get("limits").is_none());
+    }
+}
+
+#[test]
+fn restore_continues_the_count_and_refuses_contradicting_numbers() {
+    let mut d = device(ControlPath::Gateway);
+    receive(&mut d, &limit("b", 60), 1);
+    d.complete("b", Outcome::Accepted, at(1)).unwrap();
+    receive(&mut d, &limit("a", 60), 2);
+    d.complete("a", Outcome::Accepted, at(2)).unwrap();
+    let bytes = d.checkpoint(at(3)).unwrap();
+    let restore = |bytes: &[u8], now| device_for_restore(ControlPath::Gateway).restore(bytes, now);
+
+    // Every record has left with the replay window.
+    let (restart, now) = (Clock::new(1003, 0), Clock::new(1103, 100));
+    let mut restored = restore(&bytes, restart).unwrap();
+    restored.snapshot(now).unwrap();
+    assert_eq!(restored.evidence().count(), 0);
+    restored
+        .receive(ROUTE, &limit("c", 60), "reply", now)
+        .unwrap();
+    assert_eq!(record(&restored, "c")["sequence"], 3);
+
+    let edited = |edits: &[(&str, Value)]| {
+        let mut journal: Value = serde_json::from_slice(&bytes).unwrap();
+        for (pointer, value) in edits {
+            *journal.pointer_mut(pointer).unwrap() = value.clone();
+        }
+        serde_json::to_vec(&journal).unwrap()
+    };
+    let (a, b) = ("/ledger/a/sequence", "/ledger/b/sequence");
+    for edits in [
+        vec![(a, json!(1))],
+        vec![(a, Value::Null)],
+        vec![(a, json!(3))],
+        vec![(b, json!(0))],
+        vec![(a, json!(1)), (b, json!(2))],
+        vec![("/last_sequence", json!(1))],
+        vec![("/ledger/a/execution/Done/settings", Value::Null)],
+        vec![("/ledger/a/execution/Done/settings/limits", Value::Null)],
+    ] {
+        assert!(
+            matches!(
+                restore(&edited(&edits), restart),
+                Err(EngineError::Checkpoint)
+            ),
+            "{edits:?}"
+        );
+    }
+
+    let exhausted = edited(&[("/last_sequence", json!(u64::MAX))]);
+    let mut d = restore(&exhausted, restart).unwrap();
+    assert!(matches!(
+        d.receive(ROUTE, &limit("c", 60), "reply", now),
+        Err(EngineError::Capacity)
+    ));
+    assert_eq!(d.evidence().count(), 0);
+}
+
 fn device_for_restore(path: ControlPath) -> LocalDevice {
     LocalDevice::new(path, ROUTE, "edge", false, 2)
         .with_replay_window(100)

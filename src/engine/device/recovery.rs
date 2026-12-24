@@ -40,7 +40,7 @@ where
 
 impl Checkpoint {
     fn validate(&self, expected: &Provisioning) -> Result<(), EngineError> {
-        if self.version != 5
+        if self.version != 6
             || &self.provisioning != expected
             || self.ledger.len() > expected.capacity
             || self.last_utc < 0
@@ -100,7 +100,22 @@ impl Checkpoint {
         }
 
         let mut occupied = [false; 4];
+        let mut admissions = Vec::new();
         for (id, entry) in &self.ledger {
+            let recorded = match &entry.execution {
+                Execution::Pending { command, .. } => PowerSettings::of(command).is_some(),
+                Execution::Done { settings, .. } => settings
+                    .as_ref()
+                    .is_some_and(|s| s.limits.is_some() || s.failsafes.is_some()),
+            };
+            if recorded != entry.sequence.is_some() {
+                return Err(EngineError::Checkpoint);
+            }
+            admissions.extend(
+                entry
+                    .sequence
+                    .map(|n| (n, entry.received, entry.received_at)),
+            );
             let times = [
                 Some(entry.received_at),
                 entry.dispatched_at,
@@ -115,12 +130,24 @@ impl Checkpoint {
                 return Err(EngineError::Checkpoint);
             }
             match (&entry.execution, entry.finished) {
-                (Execution::Done { code, limits }, Some(finished))
+                (Execution::Done { code, settings }, Some(finished))
                     if matches!(code, 0 | 2 | 3 | 4)
                         && (entry.received..=self.last_tick).contains(&finished) =>
                 {
-                    if let Some(limits) = limits {
-                        validate(Message::new(id, "", Control::limits(limits.clone())))?;
+                    if let Some(PowerSettings { limits, failsafes }) = settings.clone() {
+                        let mut message = Message::new(
+                            id,
+                            "",
+                            Control {
+                                limits,
+                                failsafes,
+                                ..Control::default()
+                            },
+                        );
+                        if entry.related {
+                            message = message.related_to("");
+                        }
+                        validate(message)?;
                     }
                     if !entry.related {
                         ack(&expected.source, id, 0).map_err(|_| EngineError::Checkpoint)?;
@@ -151,6 +178,15 @@ impl Checkpoint {
                 }
                 _ => return Err(EngineError::Checkpoint),
             }
+        }
+        admissions.sort_unstable();
+        let numbers = 1..=self.last_sequence;
+        if !admissions.iter().all(|(n, ..)| numbers.contains(n))
+            || !admissions
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1 && w[0].2 <= w[1].2)
+        {
+            return Err(EngineError::Checkpoint);
         }
         Ok(())
     }

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
-use super::*;
-use crate::wire::{Limit, Meter, Read, TrustEntry};
+use super::{evidence::PowerSettings, *};
+use crate::wire::{Meter, Read, TrustEntry};
 
 /// Effects produced by the local role.
 pub enum DeviceEvent {
@@ -45,14 +45,15 @@ enum Execution {
     },
     Done {
         code: u64,
-        // The rest of the control can hold pairing secrets.
-        limits: Option<Power<Limit>>,
+        settings: Option<PowerSettings>,
     },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    // Present if and only if the control yields evidence.
+    sequence: Option<u64>,
     fingerprint: [u8; 32],
     related: bool,
     received: u64,
@@ -81,6 +82,7 @@ struct Checkpoint {
     provisioning: Provisioning,
     #[serde(deserialize_with = "recovery::read_ledger")]
     ledger: BTreeMap<String, Entry>,
+    last_sequence: u64,
     state: State,
     trust_revision: u64,
     deadlines: Deadlines,
@@ -111,7 +113,7 @@ impl LocalDevice {
     ) -> Self {
         Self {
             journal: Checkpoint {
-                version: 5,
+                version: 6,
                 provisioning: Provisioning {
                     path,
                     route: route.into(),
@@ -121,6 +123,7 @@ impl LocalDevice {
                     window: 86_400,
                 },
                 ledger: BTreeMap::new(),
+                last_sequence: 0,
                 state: State::default(),
                 trust_revision: 0,
                 deadlines: Deadlines::default(),
@@ -173,31 +176,40 @@ impl LocalDevice {
             })
     }
 
-    /// Evidence for every admitted power limit in the replay window, ordered by request ID.
-    /// Export completed records before the window drops them. Duplicates add no record.
+    /// Evidence for every admitted power limit and failsafe setting in the replay window,
+    /// ordered by [`Evidence::sequence`]. Export completed records after a checkpoint and
+    /// before the window drops them. Duplicates add no record.
     pub fn evidence(&self) -> impl Iterator<Item = Evidence> + '_ {
-        self.journal
+        let mut entries: Vec<_> = self
+            .journal
             .ledger
             .iter()
+            .filter(|(_, entry)| entry.sequence.is_some())
+            .collect();
+        entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
+        entries
+            .into_iter()
             .filter_map(|(id, entry)| self.record(id, entry))
     }
 
-    /// Evidence for one admitted power limit.
+    /// Evidence for one admitted power limit or failsafe setting.
     pub fn evidence_for(&self, request_id: &str) -> Option<Evidence> {
         self.record(request_id, self.journal.ledger.get(request_id)?)
     }
 
     fn record(&self, id: &str, entry: &Entry) -> Option<Evidence> {
-        let (limits, error_number) = match &entry.execution {
-            Execution::Pending { command, .. } => (&command.limits, None),
-            Execution::Done { code, limits } => (limits, Some(*code)),
+        let (settings, error_number) = match &entry.execution {
+            Execution::Pending { command, .. } => (PowerSettings::of(command), None),
+            Execution::Done { code, settings } => (settings.clone(), Some(*code)),
         };
-        let limits = limits.clone()?;
+        let PowerSettings { limits, failsafes } = settings?;
         Some(Evidence {
             path: self.journal.provisioning.path,
             route: self.journal.provisioning.route.clone(),
+            sequence: entry.sequence?,
             request_id: id.to_owned(),
             limits,
+            failsafes,
             received_at: entry.received_at,
             dispatched_at: entry.dispatched_at,
             completed_at: entry.completed_at,
@@ -490,6 +502,12 @@ impl LocalDevice {
         } else {
             None
         };
+        let settings = PowerSettings::of(control);
+        let last_sequence = self
+            .journal
+            .last_sequence
+            .checked_add(u64::from(settings.is_some()))
+            .ok_or(EngineError::Capacity)?;
         let event = match error {
             Some(code) if !related => DeviceEvent::Reply(Box::new(ack(
                 &self.journal.provisioning.source,
@@ -501,9 +519,11 @@ impl LocalDevice {
                 request_id: message.id.clone(),
             },
         };
+        self.journal.last_sequence = last_sequence;
         self.journal.ledger.insert(
             message.id.clone(),
             Entry {
+                sequence: settings.is_some().then_some(last_sequence),
                 fingerprint,
                 related,
                 received: elapsed,
@@ -516,10 +536,7 @@ impl LocalDevice {
                         command: control.clone(),
                         reconcile: false,
                     },
-                    |code| Execution::Done {
-                        code,
-                        limits: control.limits.clone(),
-                    },
+                    |code| Execution::Done { code, settings },
                 ),
             },
         );
@@ -608,11 +625,11 @@ impl LocalDevice {
             .ledger
             .get_mut(request_id)
             .expect("entry was just inspected");
-        let limits = match &mut entry.execution {
-            Execution::Pending { command, .. } => command.limits.take(),
+        let settings = match &entry.execution {
+            Execution::Pending { command, .. } => PowerSettings::of(command),
             Execution::Done { .. } => None,
         };
-        entry.execution = Execution::Done { code, limits };
+        entry.execution = Execution::Done { code, settings };
         entry.finished = Some(elapsed);
         entry.completed_at = Some(now.unix_seconds);
         Ok(reply)

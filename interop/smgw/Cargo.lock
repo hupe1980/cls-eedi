@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "cls-eedi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eebus",
  "futures-util",
@@ -928,9 +928,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smgw-cls"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2f70fd06f83bcde4f02f4743b108ee28224f52c17c7447a85340140afd847c0"
+checksum = "cb2eaf461b9102355340f22ade18852a8880cb414d6380554ee1f6ac892ad129"
 dependencies = [
  "openssl",
  "smgw-sec",
@@ -940,9 +940,9 @@ dependencies = [
 
 [[package]]
 name = "smgw-sec"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5af952a4035a8e93a5ca6a2589835285e9f9793539aac1e3b1a0f856b5110d2e"
+checksum = "74c60b3ae4cf34770ef90d8ee086daa44a21624853a794e3b4588c50dbe320f4"
 dependencies = [
  "openssl",
  "tokio",
@@ -1022,18 +1022,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.23"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9db61b622b9f55b89547fe01fd3aa62b9a706d134861ddb1756ee1ddab6749e2"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.23"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "647b465dac7ed29b9fc76840e98499e8923b0a8f4c559590c8a5aead4a78422b"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",

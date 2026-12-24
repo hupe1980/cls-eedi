@@ -12,7 +12,11 @@ a = "Yes. The local-device role runs in a control box or in the smart-meter gate
 
 [[extra.faq]]
 q = "How do I show that a § 14a power limit arrived?"
-a = "The local device keeps one record per limit with its arrival, dispatch and completion times and the equipment's answer. The records survive a restart and export as JSON."
+a = "The local device keeps one numbered record per limit with its arrival, dispatch and completion times and the equipment's answer. The records survive a restart and export as JSON."
+
+[[extra.faq]]
+q = "Which limit applied at a given time?"
+a = "Of the limits accepted for that direction up to then, the one with the highest record number, until its duration ends. The numbers order limits that arrive within the same second, and a gap in them shows a missing record. Failsafe periods are known only to the equipment."
 
 [[extra.faq]]
 q = "Which devices can it control?"

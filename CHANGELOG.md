@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+Breaking: evidence is numbered and covers failsafe settings.
+
+- `Evidence::sequence` numbers the records of a device from 1 without gaps. It orders limits accepted within one second and shows a missing record. `LocalDevice::evidence` returns records in this order.
+- Controls with a failsafe setting leave a record in `Evidence::failsafes`. `Evidence::limits` is now optional.
+- `Evidence` is `#[non_exhaustive]`. JSON records without `sequence` are refused.
+- Device checkpoints use a new format. Settle pending operations before you upgrade; 0.4 checkpoints are refused.
+
 ## 0.4.0
 
 Breaking: name the control path, get delivery evidence.

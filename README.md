@@ -40,7 +40,7 @@ let device = LocalDevice::new(ControlPath::Gateway, route, "gateway", true, 64);
 let evidence = device.evidence_for("limit-1");
 ```
 
-The record holds the limit, its arrival, dispatch and completion times and the equipment's answer. It has the same shape for a control box and for a gateway, and it survives a restart. [Delivery evidence](https://hupe1980.github.io/cls-eedi/guide/evidence/)
+The record holds the limit, its arrival, dispatch and completion times and the equipment's answer. Consecutive numbers show which limit held and whether a record is missing. The shape is the same for a control box and a gateway, and records survive a restart. [Delivery evidence](https://hupe1980.github.io/cls-eedi/guide/evidence/)
 
 ## Choose an integration
 

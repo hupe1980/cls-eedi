@@ -12,6 +12,7 @@ cls-eedi implements KEO CLS.EEDI 1.2.0. Before 1.0, a minor release can break th
 | --- | --- |
 | The codec accepts the published KEO examples | `scripts/check-reference.py` against KEO 1.2.0 |
 | A limit reaches an EEBUS peer through either control path with the same evidence | `interop/eebus`, test `limitation` |
+| Evidence names the limit the device holds, even for several limits in one second | `cargo test --test evidence` |
 | EEBUS peers accept, refuse and expire consumption and production limits | `interop/eebus`, test `limitation` |
 | Independent Python peers exchange limits and state with both roles | `just peers`, OpenEnergyTwin at pinned revisions |
 | The exchange works through a simulated smart-meter gateway with mutual TLS | `just broker` |
