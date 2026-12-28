@@ -194,8 +194,8 @@ fn an_interrupted_limit_is_released_once_with_its_remaining_time() {
         Some(Limit::active(4200).lasting(500))
     );
     assert_eq!(
-        d.evidence_for("a").unwrap().dispatched_at,
-        Some(now.unix_seconds)
+        d.evidence_for("a").unwrap().dispatched,
+        Some(d.stamp(now).unwrap())
     );
     blocked(&mut d, now);
 

@@ -95,7 +95,7 @@ impl Backend {
             pending: BTreeMap::new(),
             observations: Default::default(),
             confirmed: BTreeMap::new(),
-            timeline: Timeline::default(),
+            timeline: Timeline::new(),
         }
     }
 
@@ -134,7 +134,7 @@ impl Backend {
     /// Confirmed desired settings, including remaining or expired lifetimes. Both power
     /// directions can be represented in memory even where the 1.2.0 reply cannot carry both.
     pub fn confirmed_settings(&mut self, now: Clock) -> Result<Control, EngineError> {
-        let elapsed = self.timeline.advance(now)?;
+        let elapsed = self.timeline.advance(now)?.tick;
         let mut cumulative = Control::default();
         let mut deadlines = Deadlines::default();
         for submitted in self.confirmed.values() {
@@ -163,7 +163,7 @@ impl Backend {
         if self.pending.contains_key(id) {
             return Err(EngineError::IdConflict);
         }
-        let received_at = self.timeline.advance(now)?;
+        let received_at = self.timeline.advance(now)?.tick;
         if self
             .pending_controls()
             .any(|(_, other)| conflicts(other, &request))

@@ -13,8 +13,9 @@ mod timeline;
 
 pub use backend::{Backend, BackendEvent};
 pub use device::{DeviceEvent, InstalledCertificate, LocalDevice, Outcome};
-pub use evidence::{ControlPath, Evidence};
+pub use evidence::{ControlPath, Evidence, Stamp};
 use serde::{Deserialize, Serialize};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::wire::{Control, Message, Payload, Power, Property, State, WireError};
 use timeline::Timeline;
@@ -32,6 +33,24 @@ pub struct Clock {
 }
 
 impl Clock {
+    /// Sample the system clock now, with the time since `origin` as the monotonic part.
+    /// Take `origin` once when the process starts.
+    ///
+    /// On Linux, `Instant` stands still while the host is suspended. Limits then last longer.
+    ///
+    /// ```
+    /// use cls_eedi::engine::Clock;
+    /// let origin = std::time::Instant::now();
+    /// assert!(Clock::since(origin).unix_seconds > 1_700_000_000);
+    /// ```
+    pub fn since(origin: Instant) -> Self {
+        // Before 1970 the engines refuse the sample, like any negative time.
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(-1, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        Self::new(unix, origin.elapsed().as_secs())
+    }
+
     /// Construct a clock sample. The engines reject negative UTC and regressing elapsed time.
     pub const fn new(unix_seconds: i64, elapsed_seconds: u64) -> Self {
         Self {

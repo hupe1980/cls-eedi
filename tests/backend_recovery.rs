@@ -328,8 +328,8 @@ fn sr_001_invalid_checkpoint_policy_timing_and_journal_shapes_fail_closed() {
     rejects(duplicate);
     for (pointer, bad_value) in [
         ("/version", json!(1)),
-        ("/tick", json!(0)),
-        ("/utc", json!(-1)),
+        ("/saved/tick", json!(0)),
+        ("/saved/at", json!(-1)),
         ("/outstanding/0/1/at", json!(9)),
         ("/outstanding/0/1/at", json!(0)),
         (

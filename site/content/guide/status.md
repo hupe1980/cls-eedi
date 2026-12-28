@@ -19,6 +19,7 @@ cls-eedi implements KEO CLS.EEDI 1.2.0. Before 1.0, a minor release can break th
 | A device keeps answering with a full memory and after clock steps | `cargo test --test dependable` |
 | When every packet to the device is held back, the session ends within 30 seconds and the held command never applies | `cargo test --features mqtt,ring --test mqtt_session` |
 | Evidence names the limit the device holds, even for several limits in one second | `cargo test --test evidence` |
+| Evidence shows a corrected clock and the true period of a limit, in 2,000 generated histories | `cargo test --test evidence` |
 | EEBUS peers accept, refuse and expire consumption and production limits | `interop/eebus`, test `limitation` |
 | Independent Python peers exchange limits and state with both roles | `just peers`, OpenEnergyTwin at pinned revisions |
 | The exchange works through a simulated smart-meter gateway with mutual TLS | `just broker` |

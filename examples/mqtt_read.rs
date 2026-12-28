@@ -11,7 +11,7 @@ use std::{
     env,
     error::Error,
     net::Ipv4Addr,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -116,8 +116,7 @@ async fn run(query: Query) -> Result<String, Box<dyn Error>> {
             SessionEvent::Message { target, message } if target == query.target => message,
             _ => continue,
         };
-        let unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let clock = Clock::new(unix.try_into()?, start.elapsed().as_secs());
+        let clock = Clock::since(start);
         // A peer may answer without `relation` and repeat the request's ID in an ack.
         let ours = message.relation.as_deref() == Some(&id);
         let is_ack = matches!(message.payload, Payload::Ack(_));

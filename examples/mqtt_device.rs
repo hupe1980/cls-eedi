@@ -10,7 +10,7 @@ use cls_eedi::{
 use std::{
     error::Error,
     net::Ipv4Addr,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -22,13 +22,8 @@ struct Equipment {
 }
 
 impl Equipment {
-    fn now(&self) -> Result<Clock, Box<dyn Error>> {
-        let unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Ok(Clock::new(unix.try_into()?, self.start.elapsed().as_secs()))
-    }
-
     fn handle(&mut self, message: &Message) -> Result<Option<Message>, Box<dyn Error>> {
-        let now = self.now()?;
+        let now = Clock::since(self.start);
         let reply_id = Uuid::new_v4().to_string();
         match self.device.receive(ROUTE, message, &reply_id, now)? {
             DeviceEvent::Apply { request_id } => {
@@ -86,7 +81,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let reply = match session.next().await {
             Ok(SessionEvent::Ready) => {
                 println!("Ready for controls on clseedi/to-localdevice/demo");
-                let now = equipment.now()?;
+                let now = Clock::since(equipment.start);
                 let id = Uuid::new_v4().to_string();
                 let supported = vec![UseCase::Lpc];
                 Some(equipment.device.capabilities(&id, supported, now)?)

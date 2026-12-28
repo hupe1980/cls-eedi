@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+Breaking: evidence shows a corrected clock.
+
+- `Evidence::received`, `dispatched` and `completed` replace `received_at`, `dispatched_at` and `completed_at`. Each is a `Stamp` with the wall time, a steady tick and the number of the run. JSON records of 0.6 are refused.
+- `LocalDevice::stamp` returns the present moment to export with the records. `Stamp::on_clock_of` converts an earlier time to that clock, which reveals a step and gives the true time.
+- `Clock::since` samples both clocks in one call.
+- Device and backend checkpoints use new formats. Settle pending operations before you upgrade; 0.6 checkpoints are refused.
+
 ## 0.6.0
 
 Breaking: a device never jams, the MQTT session is asynchronous and late commands are dropped.

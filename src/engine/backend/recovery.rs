@@ -2,7 +2,7 @@
 //! Observations and read requests belong to the prior connection and must be refreshed.
 use super::*;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,8 +10,7 @@ struct Journal {
     version: u8,
     route: String,
     source: String,
-    tick: u64,
-    utc: i64,
+    saved: Stamp,
     confirmed: Vec<Submitted>,
     outstanding: Vec<(String, Submitted)>,
 }
@@ -20,7 +19,7 @@ impl Backend {
     /// Checkpoint before publishing a newly registered control and again after its ACK.
     /// Store these potentially credential-bearing bytes atomically under exclusive route ownership.
     pub fn checkpoint(&mut self, now: Clock) -> Result<Vec<u8>, EngineError> {
-        let tick = self.timeline.advance(now)?;
+        let saved = self.timeline.advance(now)?;
         let outstanding = self
             .pending
             .iter()
@@ -33,8 +32,7 @@ impl Backend {
             version: VERSION,
             route: self.route.clone(),
             source: self.source.clone(),
-            tick,
-            utc: now.unix_seconds,
+            saved,
             confirmed: self.confirmed.values().cloned().collect(),
             outstanding,
         };
@@ -53,9 +51,9 @@ impl Backend {
         {
             return Err(EngineError::Checkpoint);
         }
-        let (timeline, _) = Timeline::resume(journal.tick, journal.utc, now)?;
+        let (timeline, _) = Timeline::resume(journal.saved, now)?;
         let validate = |id: &str, item: &Submitted| -> Result<(), EngineError> {
-            if item.at > journal.tick {
+            if item.at > journal.saved.tick {
                 return Err(EngineError::Checkpoint);
             }
             Message::new(id, &self.source, item.control.clone())

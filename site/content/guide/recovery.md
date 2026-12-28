@@ -22,9 +22,9 @@ On restart, create the device with the same control path, route, source and kind
 | The equipment did not apply it | `retry(id)`, then dispatch again with the time left |
 | You cannot tell | Nothing yet. It stays pending. |
 
-## Clocks
+## What if the wall clock is corrected?
 
-Pass a `Clock` with UTC and a monotonic reading. The monotonic part ends limits, so a UTC correction never moves the end of a running limit. Between checkpoint and restore only UTC is available. If it went back, the time off counts as zero and the limit holds longer, never shorter. If it jumped ahead, a limit ends early.
+Pass `Clock::since(start)`, with `start` an `Instant` from the start of the process. It samples UTC and a monotonic clock. The monotonic part ends limits, so a UTC correction never moves the end of a running limit, and the [evidence](../evidence/#what-if-the-device-s-clock-was-wrong) shows it. Between checkpoint and restore only UTC is available. If it went back, the time off counts as zero and the limit holds longer, never shorter. If it jumped ahead, a limit ends early.
 
 ## Memory
 

@@ -587,3 +587,16 @@ fn receipt_deadline_applies_to_queued_active_and_inactive_limits_in_both_directi
         }
     }
 }
+
+#[test]
+fn one_call_samples_both_clocks() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let origin = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .expect("the host runs for more than five seconds");
+    let unix = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let before = unix().as_secs() as i64;
+    let clock = Clock::since(origin);
+    assert!((before..=unix().as_secs() as i64).contains(&clock.unix_seconds));
+    assert!((5..60).contains(&clock.elapsed_seconds));
+}

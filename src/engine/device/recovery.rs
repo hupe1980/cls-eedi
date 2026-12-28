@@ -1,7 +1,7 @@
 //! Application-owned crash recovery records and invariants.
 use super::*;
 
-pub(super) const VERSION: u8 = 7;
+pub(super) const VERSION: u8 = 8;
 
 // A repeated ledger key would silently replace the earlier equipment outcome in a
 // plain BTreeMap deserialization. Treat an ambiguous journal as damaged.
@@ -36,6 +36,7 @@ impl Checkpoint {
             || &self.provisioning != expected
             || (expected.subsequent && self.state.trust.is_some())
             || (self.trust_revision != 0) != self.state.trust.is_some()
+            || self.time_off > self.saved.tick
         {
             return Err(EngineError::Checkpoint);
         }
@@ -65,7 +66,7 @@ impl Checkpoint {
                 (None, None) => true,
                 (Some(end), Some(duration)) => end
                     .checked_sub(u64::from(duration))
-                    .is_some_and(|start| start <= self.tick),
+                    .is_some_and(|start| start <= self.saved.tick),
                 _ => false,
             };
             if !consistent {
@@ -79,7 +80,7 @@ impl Checkpoint {
                 .as_ref()
                 .and_then(|n| n.interval)
                 .ok_or(EngineError::Checkpoint)?;
-            if next.saturating_sub(self.tick) > u64::from(interval) {
+            if next.saturating_sub(self.saved.tick) > u64::from(interval) {
                 return Err(EngineError::Checkpoint);
             }
         }
@@ -97,21 +98,35 @@ impl Checkpoint {
                 return Err(EngineError::Checkpoint);
             }
             admissions.extend(entry.sequence.map(|n| (n, entry.received)));
-            let times = [
-                Some(entry.received_at),
-                entry.dispatched_at,
-                entry.completed_at,
-            ];
-            if entry.received > self.tick
-                || times.into_iter().flatten().any(|t| t < 0)
-                || entry.finished.is_some() != entry.completed_at.is_some()
+            let completed = match &entry.execution {
+                Execution::Pending { .. } => None,
+                Execution::Done { completed, .. } => Some(*completed),
+            };
+            // The wall clock may go back between two stamps. Ticks and runs never do.
+            let mut last = Stamp::ORIGIN;
+            for stamp in [
+                Some(entry.received),
+                entry.dispatched,
+                completed,
+                Some(self.saved),
+            ]
+            .into_iter()
+            .flatten()
             {
-                return Err(EngineError::Checkpoint);
+                if stamp.at < 0 || !stamp.follows(last) {
+                    return Err(EngineError::Checkpoint);
+                }
+                last = stamp;
             }
-            match (&entry.execution, entry.finished) {
-                (Execution::Done { code, settings }, Some(finished))
-                    if matches!(code, 0 | 2 | 3 | 4)
-                        && (entry.received..=self.tick).contains(&finished) =>
+            match &entry.execution {
+                Execution::Done {
+                    code,
+                    settings,
+                    completed,
+                    uptime,
+                } if matches!(code, 0 | 2 | 3 | 4)
+                    && *uptime <= completed.tick
+                    && *uptime <= self.saved.tick - self.time_off =>
                 {
                     if let Some(PowerSettings { limits, failsafes }) = settings.clone() {
                         let mut message = Message::new(
@@ -132,7 +147,7 @@ impl Checkpoint {
                         ack(&expected.source, id, 0).map_err(|_| EngineError::Checkpoint)?;
                     }
                 }
-                (Execution::Pending { command, .. }, None) => {
+                Execution::Pending { command, .. } => {
                     if expected.subsequent && command.trust.is_some() {
                         return Err(EngineError::Checkpoint);
                     }
@@ -152,18 +167,18 @@ impl Checkpoint {
                     }
                     validate(message)?;
                     Deadlines::default()
-                        .update(command, entry.received)
+                        .update(command, entry.received.tick)
                         .map_err(|_| EngineError::Checkpoint)?;
                 }
                 _ => return Err(EngineError::Checkpoint),
             }
         }
-        admissions.sort_unstable();
+        admissions.sort_unstable_by_key(|(n, _)| *n);
         let numbers = 1..=self.last_sequence;
         if !admissions.iter().all(|(n, ..)| numbers.contains(n))
             || !admissions
                 .windows(2)
-                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+                .all(|w| w[0].0 < w[1].0 && w[1].1.follows(w[0].1))
         {
             return Err(EngineError::Checkpoint);
         }
@@ -175,8 +190,7 @@ impl LocalDevice {
     /// Create a point-in-time checkpoint. It can contain pairing secrets. Store atomically
     /// under application access controls, before actuation and before sending its acknowledgement.
     pub fn checkpoint(&mut self, now: Clock) -> Result<Vec<u8>, EngineError> {
-        self.journal.tick = self.tick(now)?;
-        self.journal.utc = self.timeline.utc;
+        self.journal.saved = self.stamp(now)?;
         serde_json::to_vec(&self.journal).map_err(|_| EngineError::Checkpoint)
     }
 
@@ -191,20 +205,18 @@ impl LocalDevice {
         let mut journal: Checkpoint =
             serde_json::from_slice(bytes).map_err(|_| EngineError::Checkpoint)?;
         journal.validate(&self.journal.provisioning)?;
-        let (timeline, downtime) = Timeline::resume(journal.tick, journal.utc, now)?;
+        let (timeline, downtime) = Timeline::resume(journal.saved, now)?;
         for entry in journal.ledger.values_mut() {
             if let Execution::Pending { reconcile, .. } = &mut entry.execution {
                 *reconcile = true;
             }
-            // Time off ages limits, not the memory of answered controls.
-            if let Some(finished) = &mut entry.finished {
-                *finished = finished.checked_add(downtime).ok_or(EngineError::Clock)?;
-            }
         }
+        // Time off ages limits, not the memory of answered controls.
+        journal.time_off += downtime;
         self.journal = journal;
         self.timeline = timeline;
         self.awaiting_control = None;
-        self.tick(now)?;
+        self.stamp(now)?;
         Ok(self)
     }
 }

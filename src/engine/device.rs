@@ -48,6 +48,9 @@ enum Execution {
     Done {
         code: u64,
         settings: Option<PowerSettings>,
+        completed: Stamp,
+        // Tick without time off. It ages the entry.
+        uptime: u64,
     },
 }
 
@@ -58,12 +61,19 @@ struct Entry {
     sequence: Option<u64>,
     fingerprint: [u8; 32],
     related: bool,
-    received: u64,
-    finished: Option<u64>,
-    received_at: i64,
-    dispatched_at: Option<i64>,
-    completed_at: Option<i64>,
+    received: Stamp,
+    dispatched: Option<Stamp>,
     execution: Execution,
+}
+
+impl Entry {
+    /// Uptime at completion.
+    fn settled(&self) -> Option<u64> {
+        match self.execution {
+            Execution::Pending { .. } => None,
+            Execution::Done { uptime, .. } => Some(uptime),
+        }
+    }
 }
 
 /// Whom the device answers to. A checkpoint for another identity is refused.
@@ -88,8 +98,9 @@ struct Checkpoint {
     trust_revision: u64,
     deadlines: Deadlines,
     next_notification: Option<u64>,
-    tick: u64,
-    utc: i64,
+    saved: Stamp,
+    /// Seconds switched off that the tick contains.
+    time_off: u64,
 }
 
 /// Pending controls hold disjoint properties, so four slots always suffice for them.
@@ -132,6 +143,7 @@ impl LocalDevice {
     /// The first local device behind a gateway. It remembers up to 256 answered controls
     /// for 24 hours.
     pub fn new(path: ControlPath, route: impl Into<String>, source: impl Into<String>) -> Self {
+        let timeline = Timeline::new();
         Self {
             journal: Checkpoint {
                 version: recovery::VERSION,
@@ -147,10 +159,10 @@ impl LocalDevice {
                 trust_revision: 0,
                 deadlines: Deadlines::default(),
                 next_notification: None,
-                tick: 0,
-                utc: 0,
+                saved: timeline.now(),
+                time_off: 0,
             },
-            timeline: Timeline::default(),
+            timeline,
             capacity: 256,
             window: 86_400,
             awaiting_control: None,
@@ -178,14 +190,23 @@ impl LocalDevice {
         self
     }
 
-    fn tick(&mut self, now: Clock) -> Result<u64, EngineError> {
-        let tick = self.timeline.advance(now)?;
-        let window = self.window;
+    /// Seconds the device ran, without time off.
+    const fn uptime(&self, now: Stamp) -> u64 {
+        now.tick - self.journal.time_off
+    }
+
+    /// The present moment on the clocks of this device.
+    ///
+    /// Export it with [`evidence`](Self::evidence) as the reference for
+    /// [`Stamp::on_clock_of`], taken while the wall clock is known to be right.
+    pub fn stamp(&mut self, now: Clock) -> Result<Stamp, EngineError> {
+        let now = self.timeline.advance(now)?;
+        let (uptime, window) = (self.uptime(now), self.window);
         self.journal.ledger.retain(|_, e| {
-            !e.finished
-                .is_some_and(|finished| tick.saturating_sub(finished) >= window)
+            !e.settled()
+                .is_some_and(|settled| uptime.saturating_sub(settled) >= window)
         });
-        Ok(tick)
+        Ok(now)
     }
 
     /// Drop the oldest answered controls until fewer than `capacity` controls remain or
@@ -196,7 +217,7 @@ impl LocalDevice {
                 .journal
                 .ledger
                 .iter()
-                .filter_map(|(id, e)| Some(((e.finished?, e.received, e.sequence), id)))
+                .filter_map(|(id, e)| Some(((e.settled()?, e.received.tick, e.sequence), id)))
                 .min()
                 .map(|(_, id)| id.clone())
             else {
@@ -240,9 +261,14 @@ impl LocalDevice {
     }
 
     fn record(&self, id: &str, entry: &Entry) -> Option<Evidence> {
-        let (settings, error_number) = match &entry.execution {
-            Execution::Pending { command, .. } => (PowerSettings::of(command), None),
-            Execution::Done { code, settings } => (settings.clone(), Some(*code)),
+        let (settings, completed, error_number) = match &entry.execution {
+            Execution::Pending { command, .. } => (PowerSettings::of(command), None, None),
+            Execution::Done {
+                code,
+                settings,
+                completed,
+                ..
+            } => (settings.clone(), Some(*completed), Some(*code)),
         };
         let PowerSettings { limits, failsafes } = settings?;
         Some(Evidence {
@@ -252,9 +278,9 @@ impl LocalDevice {
             request_id: id.to_owned(),
             limits,
             failsafes,
-            received_at: entry.received_at,
-            dispatched_at: entry.dispatched_at,
-            completed_at: entry.completed_at,
+            received: entry.received,
+            dispatched: entry.dispatched,
+            completed,
             error_number,
         })
     }
@@ -269,7 +295,7 @@ impl LocalDevice {
         id: &str,
         now: Clock,
     ) -> Result<Option<Control>, EngineError> {
-        let elapsed = self.tick(now)?;
+        let stamp = self.stamp(now)?;
         let entry = self
             .journal
             .ledger
@@ -282,14 +308,19 @@ impl LocalDevice {
             return Err(EngineError::ReconciliationRequired);
         }
         let mut deadlines = Deadlines::default();
-        deadlines.update(command, entry.received)?;
-        if deadlines.0.into_iter().flatten().any(|end| end <= elapsed) {
+        deadlines.update(command, entry.received.tick)?;
+        if deadlines
+            .0
+            .into_iter()
+            .flatten()
+            .any(|end| end <= stamp.tick)
+        {
             return Ok(None);
         }
         let mut command = command.clone();
-        deadlines.apply(&mut command.limits, elapsed);
+        deadlines.apply(&mut command.limits, stamp.tick);
         *reconcile = true;
-        entry.dispatched_at = Some(now.unix_seconds);
+        entry.dispatched = Some(stamp);
         Ok(Some(command))
     }
 
@@ -333,7 +364,7 @@ impl LocalDevice {
             return Err(EngineError::Unexpected);
         };
         *reconcile = false;
-        entry.dispatched_at = None;
+        entry.dispatched = None;
         Ok(())
     }
 
@@ -363,7 +394,7 @@ impl LocalDevice {
         values: Vec<UseCase>,
         now: Clock,
     ) -> Result<Message, EngineError> {
-        self.tick(now)?;
+        self.stamp(now)?;
         let update = State {
             timestamp: now.unix_seconds,
             supported_eebus_use_cases: Some(values.clone()),
@@ -408,16 +439,16 @@ impl LocalDevice {
 
     /// Build current state at the supplied time without emitting a notification.
     pub fn snapshot(&mut self, now: Clock) -> Result<State, EngineError> {
-        let elapsed = self.tick(now)?;
+        let stamp = self.stamp(now)?;
         let mut state = self.journal.state.clone();
-        self.journal.deadlines.apply(&mut state.limits, elapsed);
+        self.journal.deadlines.apply(&mut state.limits, stamp.tick);
         state.timestamp = now.unix_seconds;
         Ok(state)
     }
 
     /// Poll an active notification schedule. A late poll coalesces missed intervals.
     pub fn notification(&mut self, id: &str, now: Clock) -> Result<Option<Message>, EngineError> {
-        let elapsed = self.tick(now)?;
+        let stamp = self.stamp(now)?;
         let Some(notify) = &self.journal.state.notify else {
             return Ok(None);
         };
@@ -429,7 +460,11 @@ impl LocalDevice {
         if now.unix_seconds >= end || sources.is_empty() {
             return Ok(None);
         }
-        if !self.journal.next_notification.is_some_and(|t| t <= elapsed) {
+        if !self
+            .journal
+            .next_notification
+            .is_some_and(|t| t <= stamp.tick)
+        {
             return Ok(None);
         }
         let meters = self
@@ -450,7 +485,7 @@ impl LocalDevice {
                 ..State::default()
             }),
         ))?;
-        self.journal.next_notification = elapsed.checked_add(u64::from(interval));
+        self.journal.next_notification = stamp.tick.checked_add(u64::from(interval));
         Ok(Some(message))
     }
 
@@ -530,7 +565,8 @@ impl LocalDevice {
         control: &Control,
         now: Clock,
     ) -> Result<DeviceEvent, EngineError> {
-        let elapsed = self.tick(now)?;
+        let stamp = self.stamp(now)?;
+        let uptime = self.uptime(stamp);
         let fingerprint: [u8; 32] = Sha256::digest(message.encode()?).into();
         let related = message.relation.is_some();
         if let Some(prior) = self.journal.ledger.get(&message.id) {
@@ -567,7 +603,7 @@ impl LocalDevice {
             ack(&self.journal.provisioning.source, &message.id, 0)?;
         }
         let mut deadlines = Deadlines::default();
-        deadlines.update(control, elapsed)?;
+        deadlines.update(control, stamp.tick)?;
         let error = if !self.supports(control) {
             Some(4)
         } else if self.pending().any(|(_, other)| conflicts(control, other)) {
@@ -602,17 +638,19 @@ impl LocalDevice {
                 sequence: settings.is_some().then_some(last_sequence),
                 fingerprint,
                 related,
-                received: elapsed,
-                finished: error.map(|_| elapsed),
-                received_at: now.unix_seconds,
-                dispatched_at: None,
-                completed_at: error.map(|_| now.unix_seconds),
+                received: stamp,
+                dispatched: None,
                 execution: error.map_or_else(
                     || Execution::Pending {
                         command: control.clone(),
                         reconcile: false,
                     },
-                    |code| Execution::Done { code, settings },
+                    |code| Execution::Done {
+                        code,
+                        settings,
+                        completed: stamp,
+                        uptime,
+                    },
                 ),
             },
         );
@@ -631,7 +669,8 @@ impl LocalDevice {
         outcome: Outcome,
         now: Clock,
     ) -> Result<Option<Message>, EngineError> {
-        let elapsed = self.tick(now)?;
+        let stamp = self.stamp(now)?;
+        let uptime = self.uptime(stamp);
         let entry = self
             .journal
             .ledger
@@ -688,11 +727,11 @@ impl LocalDevice {
                 &self.journal.provisioning.source,
                 Payload::State(state.clone()),
             ))?;
-            self.journal.deadlines.update(c, entry.received)?;
+            self.journal.deadlines.update(c, entry.received.tick)?;
             if let Some(notify) = &c.notify {
                 self.journal.next_notification = notify
                     .interval
-                    .and_then(|i| elapsed.checked_add(u64::from(i)));
+                    .and_then(|i| stamp.tick.checked_add(u64::from(i)));
             }
             self.journal.state = state;
             self.journal.trust_revision = revision;
@@ -706,9 +745,12 @@ impl LocalDevice {
             Execution::Pending { command, .. } => PowerSettings::of(command),
             Execution::Done { .. } => None,
         };
-        entry.execution = Execution::Done { code, settings };
-        entry.finished = Some(elapsed);
-        entry.completed_at = Some(now.unix_seconds);
+        entry.execution = Execution::Done {
+            code,
+            settings,
+            completed: stamp,
+            uptime,
+        };
         Ok(reply)
     }
 }

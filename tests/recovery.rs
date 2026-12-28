@@ -177,8 +177,7 @@ fn corrupt_ledgers_semantic_state_and_impossible_deadlines_fail_closed() {
     let mut d = pending();
     let original: Value = serde_json::from_slice(&d.checkpoint(now(3)).unwrap()).unwrap();
     for (pointer, value) in [
-        ("/ledger/work/finished", json!(2)),
-        ("/ledger/work/received", json!(7)),
+        ("/ledger/work/received/tick", json!(7)),
         (
             "/ledger/work/execution/Pending/command/limits/power/active/consumption/value",
             json!(-7),
@@ -207,8 +206,18 @@ fn corrupt_ledgers_semantic_state_and_impossible_deadlines_fail_closed() {
     d.complete("work", Outcome::Accepted, now(3)).unwrap();
     let original: Value = serde_json::from_slice(&d.checkpoint(now(4)).unwrap()).unwrap();
     for (pointer, value) in [
-        ("/ledger/work/finished", json!(0)),
-        ("/ledger/work/execution/Done", json!(99)),
+        ("/ledger/work/received/run", json!(0)),
+        ("/ledger/work/received/run", json!(2)),
+        ("/ledger/work/received/at", json!(-1)),
+        ("/ledger/work/execution/Done/completed/tick", json!(0)),
+        ("/ledger/work/execution/Done/completed/tick", json!(5)),
+        ("/ledger/work/execution/Done/completed/run", json!(2)),
+        ("/ledger/work/execution/Done/uptime", json!(4)),
+        ("/ledger/work/execution/Done/code", json!(99)),
+        ("/saved/at", json!(-1)),
+        ("/saved/run", json!(0)),
+        ("/saved/run", json!(u64::MAX)),
+        ("/time_off", json!(5)),
         ("/deadlines/0", Value::Null),
         ("/deadlines/0", json!(100)),
     ] {
