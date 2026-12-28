@@ -1,15 +1,7 @@
 //! Application-owned crash recovery records and invariants.
 use super::*;
 
-impl Provisioning {
-    fn byte_limit(&self) -> usize {
-        // A journal entry fits its original wire message plus metadata. Extra slots
-        // cover provisioning, state and JSON framing.
-        self.capacity
-            .saturating_add(4)
-            .saturating_mul(crate::wire::MAX_MESSAGE_BYTES + 2048)
-    }
-}
+pub(super) const VERSION: u8 = 7;
 
 // A repeated ledger key would silently replace the earlier equipment outcome in a
 // plain BTreeMap deserialization. Treat an ambiguous journal as damaged.
@@ -40,15 +32,8 @@ where
 
 impl Checkpoint {
     fn validate(&self, expected: &Provisioning) -> Result<(), EngineError> {
-        if self.version != 6
+        if self.version != VERSION
             || &self.provisioning != expected
-            || self.ledger.len() > expected.capacity
-            || self.last_utc < 0
-            || self
-                .state
-                .measurements
-                .as_ref()
-                .is_some_and(|m| m.len() > expected.capacity)
             || (expected.subsequent && self.state.trust.is_some())
             || (self.trust_revision != 0) != self.state.trust.is_some()
         {
@@ -80,7 +65,7 @@ impl Checkpoint {
                 (None, None) => true,
                 (Some(end), Some(duration)) => end
                     .checked_sub(u64::from(duration))
-                    .is_some_and(|start| start <= self.last_tick),
+                    .is_some_and(|start| start <= self.tick),
                 _ => false,
             };
             if !consistent {
@@ -94,7 +79,7 @@ impl Checkpoint {
                 .as_ref()
                 .and_then(|n| n.interval)
                 .ok_or(EngineError::Checkpoint)?;
-            if next.saturating_sub(self.last_tick) > u64::from(interval) {
+            if next.saturating_sub(self.tick) > u64::from(interval) {
                 return Err(EngineError::Checkpoint);
             }
         }
@@ -111,20 +96,14 @@ impl Checkpoint {
             if recorded != entry.sequence.is_some() {
                 return Err(EngineError::Checkpoint);
             }
-            admissions.extend(
-                entry
-                    .sequence
-                    .map(|n| (n, entry.received, entry.received_at)),
-            );
+            admissions.extend(entry.sequence.map(|n| (n, entry.received)));
             let times = [
                 Some(entry.received_at),
                 entry.dispatched_at,
                 entry.completed_at,
-                Some(self.last_utc),
             ];
-            if entry.received > self.last_tick
-                || entry.received_at < 0
-                || !times.into_iter().flatten().is_sorted()
+            if entry.received > self.tick
+                || times.into_iter().flatten().any(|t| t < 0)
                 || entry.finished.is_some() != entry.completed_at.is_some()
             {
                 return Err(EngineError::Checkpoint);
@@ -132,7 +111,7 @@ impl Checkpoint {
             match (&entry.execution, entry.finished) {
                 (Execution::Done { code, settings }, Some(finished))
                     if matches!(code, 0 | 2 | 3 | 4)
-                        && (entry.received..=self.last_tick).contains(&finished) =>
+                        && (entry.received..=self.tick).contains(&finished) =>
                 {
                     if let Some(PowerSettings { limits, failsafes }) = settings.clone() {
                         let mut message = Message::new(
@@ -184,7 +163,7 @@ impl Checkpoint {
         if !admissions.iter().all(|(n, ..)| numbers.contains(n))
             || !admissions
                 .windows(2)
-                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1 && w[0].2 <= w[1].2)
+                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
         {
             return Err(EngineError::Checkpoint);
         }
@@ -196,46 +175,34 @@ impl LocalDevice {
     /// Create a point-in-time checkpoint. It can contain pairing secrets. Store atomically
     /// under application access controls, before actuation and before sending its acknowledgement.
     pub fn checkpoint(&mut self, now: Clock) -> Result<Vec<u8>, EngineError> {
-        self.tick(now)?;
-        let bytes = serde_json::to_vec(&self.journal).map_err(|_| EngineError::Checkpoint)?;
-        if bytes.len() > self.journal.provisioning.byte_limit() {
-            return Err(EngineError::Capacity);
-        }
-        Ok(bytes)
+        self.journal.tick = self.tick(now)?;
+        self.journal.utc = self.timeline.utc;
+        serde_json::to_vec(&self.journal).map_err(|_| EngineError::Checkpoint)
     }
 
-    /// Resume from an application-controlled checkpoint using externally provisioned identity,
-    /// control path, target kind, capacity and replay window. Use a fresh engine and synchronized UTC.
-    /// Commit checkpoints atomically with one writer per route and protect them against rollback.
-    /// Recovered pending operations remain blocked from dispatch until equipment confirms their outcome.
+    /// Resume from a stored checkpoint. `self` supplies the identity, which must match, and
+    /// the capacity and replay window, which may differ from the run before.
+    ///
+    /// Commit checkpoints atomically with one writer per route and protect them against
+    /// rollback. A wall clock behind the stored one counts as no time off, so a limit may
+    /// hold longer but never shorter. Pending controls stay blocked until you call
+    /// [`complete`](Self::complete) or [`retry`](Self::retry).
     pub fn restore(mut self, bytes: &[u8], now: Clock) -> Result<Self, EngineError> {
-        let byte_limit = self.journal.provisioning.byte_limit();
-        if bytes.len() > byte_limit {
-            return Err(EngineError::Checkpoint);
-        }
         let mut journal: Checkpoint =
             serde_json::from_slice(bytes).map_err(|_| EngineError::Checkpoint)?;
         journal.validate(&self.journal.provisioning)?;
-        let downtime = now
-            .unix_seconds
-            .checked_sub(journal.last_utc)
-            .and_then(|t| u64::try_from(t).ok())
-            .ok_or(EngineError::Clock)?;
-        self.origin = now.elapsed_seconds;
-        self.offset = journal
-            .last_tick
-            .checked_add(downtime)
-            .ok_or(EngineError::Clock)?;
+        let (timeline, downtime) = Timeline::resume(journal.tick, journal.utc, now)?;
         for entry in journal.ledger.values_mut() {
             if let Execution::Pending { reconcile, .. } = &mut entry.execution {
                 *reconcile = true;
             }
-            // Downtime ages physical limits, but cannot alone authorize a repeated write.
+            // Time off ages limits, not the memory of answered controls.
             if let Some(finished) = &mut entry.finished {
                 *finished = finished.checked_add(downtime).ok_or(EngineError::Clock)?;
             }
         }
         self.journal = journal;
+        self.timeline = timeline;
         self.awaiting_control = None;
         self.tick(now)?;
         Ok(self)

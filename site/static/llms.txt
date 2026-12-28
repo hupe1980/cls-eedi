@@ -6,13 +6,13 @@ Install with `cargo add cls-eedi`. The local-device role runs in a control box o
 
 ## Guides
 
-- [Getting started](https://hupe1980.github.io/cls-eedi/guide/getting-started/): Validate a message and follow a timed power limit from the backend to simulated equipment.
-- [MQTT and routing](https://hupe1980.github.io/cls-eedi/guide/mqtt/): Provision CLS.EEDI topics per device, enforce broker permissions and read state over MQTT 5 with mutual TLS.
-- [State and metering](https://hupe1980.github.io/cls-eedi/guide/metering/): Interpret selective replies, inspect signed meter readings and calculate a complete controllable fleet total.
-- [Equipment and commissioning](https://hupe1980.github.io/cls-eedi/guide/equipment/): Connect EEBUS appliances, deliver consumption and production limits, and inspect SHIP trust state.
+- [Getting started](https://hupe1980.github.io/cls-eedi/guide/getting-started/): Install the CLS.EEDI library for Rust, validate a JSON message and follow a timed § 14a power limit from the grid backend to simulated equipment.
+- [MQTT and routing](https://hupe1980.github.io/cls-eedi/guide/mqtt/): Run the asynchronous MQTT 5 session, bound how late a power limit can arrive, provision topics per device and enforce broker permissions.
+- [State and metering](https://hupe1980.github.io/cls-eedi/guide/metering/): Read CLS.EEDI state in Rust: interpret selective replies, inspect signed smart-meter readings and sum the controllable power of a fleet.
+- [Equipment and commissioning](https://hupe1980.github.io/cls-eedi/guide/equipment/): Control EEBUS heat pumps, wallboxes and inverters from Rust: write LPC and LPP limits and failsafe values, and confirm SHIP pairings.
 - [Delivery evidence](https://hupe1980.github.io/cls-eedi/guide/evidence/): Show that a § 14a power limit reached an EEBUS device through a control box or a smart-meter gateway, which limit held, and whether a record is missing.
-- [Recovery and deployment](https://hupe1980.github.io/cls-eedi/guide/recovery/): Persist commands and equipment outcomes, reconcile interrupted writes and choose per-target policies.
-- [Interoperability and verification](https://hupe1980.github.io/cls-eedi/guide/verification/): Run the CLS.EEDI, EEBUS and MQTT peer checks, validate the KEO reference messages and measure codec performance.
+- [Recovery and deployment](https://hupe1980.github.io/cls-eedi/guide/recovery/): Resume CLS.EEDI power limits after a crash: store checkpoints, settle or retry uncertain equipment writes and choose per-target policies.
+- [Interoperability and verification](https://hupe1980.github.io/cls-eedi/guide/verification/): Reproduce the CLS.EEDI, EEBUS, MQTT and smart-meter gateway interoperability checks, validate the KEO examples and measure the codec.
 - [Status](https://hupe1980.github.io/cls-eedi/guide/status/): What cls-eedi has proven with software peers, which check proves it, and what still needs a real installation.
 
 ## Reference

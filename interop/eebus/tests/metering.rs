@@ -5,7 +5,7 @@ use cls_eedi::{
     eebus::{meter_snapshot, MeterProfile},
     engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice},
     metering::controllable_total_power,
-    wire::{Measurement, Message, Meter, MeterPower, ScaledNumber},
+    wire::{Measurement, Message, Meter, MeterPower, MeterSource, Property, Read, ScaledNumber},
 };
 use eebus::{
     model::{
@@ -165,7 +165,10 @@ fn over_wire(datagram: &Datagram) -> Datagram {
 fn readback(device: &mut LocalDevice, backend: &mut Backend, tick: u32) -> Vec<Meter> {
     let now = Clock::new(1_000 + i64::from(tick), u64::from(tick));
     let read = backend
-        .read(&format!("read-{tick}"), vec!["measurements".into()])
+        .read(
+            &format!("read-{tick}"),
+            Read::only([Property::Measurements]),
+        )
         .unwrap();
     let read = Message::decode(&read.encode().unwrap()).unwrap();
     let DeviceEvent::Reply(reply) = device
@@ -202,15 +205,12 @@ fn publish_window(device: &mut LocalDevice, grid: Meter, loads: &[Meter]) {
         .collect();
     let mut observations = vec![grid];
     if let Some(value) = controllable_total_power(&["pump-east", "pump-west"], &samples).unwrap() {
-        observations.push(Meter {
-            id: "controllable-total".into(),
-            source: "controllable".into(),
-            power: Some(MeterPower {
-                total: Some(Measurement { value }),
-                ..Default::default()
-            }),
+        let mut aggregate = Meter::new("controllable-total", MeterSource::Controllable);
+        aggregate.power = Some(MeterPower {
+            total: Some(Measurement { value }),
             ..Default::default()
         });
+        observations.push(aggregate);
     }
     device.observe_meters(observations).unwrap();
 }
@@ -248,8 +248,8 @@ fn measured_sign_scale_source_phase_and_invalidation_reach_backend() {
         east.unit.measurement_id(&power),
         grid.unit.measurement_id(&energy)
     );
-    let mut backend = Backend::new("site", "backend", 16);
-    let mut device = LocalDevice::new(ControlPath::ControlBox, "site", "collector", false, 16);
+    let mut backend = Backend::new("site", "backend");
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "site", "collector");
     let e = east.sample();
     let w = west.sample();
     assert_eq!(total(&e), Some(number(125125, -3)));
@@ -260,8 +260,14 @@ fn measured_sign_scale_source_phase_and_invalidation_reach_backend() {
     publish_window(&mut device, grid.sample(), &[e, w]);
     let meters = readback(&mut device, &mut backend, 0);
     assert_eq!(meters.len(), 2);
-    let gcp = meters.iter().find(|m| m.source == "gcp").unwrap();
-    let combined = meters.iter().find(|m| m.source == "controllable").unwrap();
+    let gcp = meters
+        .iter()
+        .find(|m| m.source == MeterSource::Gcp)
+        .unwrap();
+    let combined = meters
+        .iter()
+        .find(|m| m.source == MeterSource::Controllable)
+        .unwrap();
     assert_eq!(gcp.id, "site-boundary");
     assert_eq!(total(gcp), Some(number(-127525, -2)));
     assert_eq!(
@@ -316,7 +322,7 @@ fn measured_sign_scale_source_phase_and_invalidation_reach_backend() {
     let restored = readback(&mut device, &mut backend, 4);
     let aggregate = restored
         .iter()
-        .find(|m| m.source == "controllable")
+        .find(|m| m.source == MeterSource::Controllable)
         .unwrap();
     assert_eq!(total(aggregate).unwrap().to_string(), "0");
 }

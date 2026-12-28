@@ -1,7 +1,7 @@
 //! A backend, simulated equipment acceptance and a selective read over encoded JSON.
 use cls_eedi::{
     engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice, Outcome},
-    wire::{Control, Limit, Message, Power},
+    wire::{Control, Limit, Message, Power, Property, Read, UseCase},
 };
 use std::error::Error;
 
@@ -9,9 +9,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let route = "example-device";
     let receipt = Clock::new(1_800_000_000, 0);
     let later = Clock::new(1_800_000_010, 10);
-    let mut backend = Backend::new(route, "operator", 16);
-    let mut device = LocalDevice::new(ControlPath::ControlBox, route, "meter-room", false, 16);
-    device.capabilities("capabilities-1", vec!["lpc".into()], receipt)?;
+    let mut backend = Backend::new(route, "operator");
+    let mut device = LocalDevice::new(ControlPath::ControlBox, route, "meter-room");
+    device.capabilities("capabilities-1", vec![UseCase::Lpc], receipt)?;
 
     let control = Control::limits(Power::consumption(Limit::active(4200).lasting(60)));
     let request = backend.send_control("limit-1", control, receipt)?;
@@ -32,13 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .complete(&request_id, Outcome::Accepted, receipt)?
         .ok_or("expected an acknowledgement")?;
     let event = backend.receive(route, &Message::decode(&ack.encode()?)?, "reply-3", receipt)?;
-    if !matches!(
-        event,
-        BackendEvent::Acknowledged {
-            error_number: 0,
-            ..
-        }
-    ) {
+    if !matches!(event, BackendEvent::Accepted { .. }) {
         return Err("equipment did not accept the command".into());
     }
     let duplicate = device.receive(route, &incoming, "reply-4", later)?;
@@ -47,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let evidence = device.evidence_for("limit-1").ok_or("missing evidence")?;
     println!("{}", serde_json::to_string_pretty(&evidence)?);
-    let read = backend.read("read-1", vec!["limits".into()])?;
+    let read = backend.read("read-1", Read::only([Property::Limits]))?;
     let DeviceEvent::Reply(state) = device.receive(route, &read, "state-1", later)? else {
         return Err("expected a state reply".into());
     };

@@ -134,7 +134,7 @@ impl Routes {
         }
     }
 
-    /// Resolve a publication observed at the receiving end. SR-002.
+    /// Resolve a publication observed at the receiving end.
     pub fn receive(&self, receiver: Role, topic: &str, retain: bool) -> Result<Target, RouteError> {
         if topic.len() > u16::MAX.into() {
             return Err(RouteError::TooLong);

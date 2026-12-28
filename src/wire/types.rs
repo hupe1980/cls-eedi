@@ -17,6 +17,80 @@ pub enum Kind {
     LocalDeviceStatus,
 }
 
+macro_rules! names {
+    ($(#[$doc:meta])* $name:ident { $($(#[$item:meta])* $variant:ident = $text:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$item])* #[serde(rename = $text)] $variant,)+
+        }
+        impl $name {
+            /// Every value, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            /// The name on the wire.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.pad(self.as_str())
+            }
+        }
+    };
+}
+names! {
+    /// A property of the device state that a read can select.
+    Property {
+        Limits = "limits",
+        Failsafes = "failsafes",
+        Trust = "trust",
+        Notify = "notify",
+        Measurements = "measurements",
+        SupportedEebusUseCases = "supportedEebusUseCases",
+    }
+}
+names! {
+    /// An EEBUS use case that the local device can serve.
+    UseCase {
+        /// Limitation of power consumption: consumption limits and failsafes.
+        Lpc = "lpc",
+        /// Limitation of power production: production limits and failsafes.
+        Lpp = "lpp",
+        /// Monitoring of the grid connection point.
+        Mgcp = "mgcp",
+        /// Monitoring of power consumption.
+        Mpc = "mpc",
+    }
+}
+names! {
+    /// Where a meter reading was taken.
+    MeterSource {
+        /// The grid connection point.
+        Gcp = "gcp",
+        /// All controllable devices together.
+        Controllable = "controllable",
+    }
+}
+
+/// Read a list of names and drop those this version does not know.
+fn known<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    use serde::de::{value::Error, IntoDeserializer};
+    let names = Vec::<String>::deserialize(deserializer)?;
+    Ok(Some(
+        names
+            .into_iter()
+            .filter_map(|name| {
+                T::deserialize(IntoDeserializer::<Error>::into_deserializer(name)).ok()
+            })
+            .collect(),
+    ))
+}
+
 pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
@@ -165,9 +239,27 @@ pub struct Notify {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "known"
     )]
-    pub source: Option<Vec<String>>,
+    pub source: Option<Vec<MeterSource>>,
+}
+
+impl Notify {
+    /// Send the readings of `sources` every `interval` seconds until `end_time`, in Unix
+    /// seconds. Controls reject an interval of zero.
+    #[must_use]
+    pub fn every(interval: u32, end_time: i64, sources: Vec<MeterSource>) -> Self {
+        Self {
+            interval: Some(interval),
+            end_time: Some(end_time),
+            source: Some(sources),
+        }
+    }
+    /// Stop notifications.
+    #[must_use]
+    pub fn off() -> Self {
+        Self::default()
+    }
 }
 
 /// Exact meter value equal to `number × 10^scale`. The wire property supplies its unit.
@@ -315,11 +407,11 @@ pub struct MeterPower {
 }
 
 /// Latest measurements for one source.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Meter {
     pub id: String,
-    pub source: String,
+    pub source: MeterSource,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -358,11 +450,29 @@ pub struct Meter {
     pub power: Option<MeterPower>,
 }
 
+impl Meter {
+    /// A meter without readings.
+    #[must_use]
+    pub fn new(id: impl Into<String>, source: MeterSource) -> Self {
+        Self {
+            id: id.into(),
+            source,
+            id_type: None,
+            frequency: None,
+            energy: None,
+            current: None,
+            voltage: None,
+            power: None,
+        }
+    }
+}
+
 /// Backend desired settings. A standalone control carries exactly one property and,
 /// for `limits` and `failsafes`, exactly one direction.
 ///
 /// On the wire both power properties nest as `power.active.{consumption,production}`.
-/// The library flattens that to [`Power`] and rejects a direction at any other level.
+/// The library flattens that to [`Power`]. KEO 1.2.0 would ignore a direction at any other
+/// level, so a limit would read as no limit. The library rejects it.
 ///
 /// ```
 /// use cls_eedi::wire::{Control, Limit, Message, Payload, Power, WireError};
@@ -377,7 +487,7 @@ pub struct Meter {
 ///     .replace("}}}}}}", "}}}}");
 /// assert_eq!(
 ///     Message::decode(misplaced.as_bytes()),
-///     Err(WireError::Field("limits direction outside power.active"))
+///     Err(WireError::Field("direction outside power.active"))
 /// );
 /// # Ok::<(), cls_eedi::wire::WireError>(())
 /// ```
@@ -423,6 +533,22 @@ impl Control {
     pub fn failsafes(failsafes: Power<i64>) -> Self {
         Self {
             failsafes: Some(failsafes),
+            ..Self::default()
+        }
+    }
+    /// A standalone replacement of the whole trust list.
+    #[must_use]
+    pub fn trust(trust: Vec<TrustEntry>) -> Self {
+        Self {
+            trust: Some(trust),
+            ..Self::default()
+        }
+    }
+    /// A standalone change of the notification schedule.
+    #[must_use]
+    pub fn notify(notify: Notify) -> Self {
+        Self {
+            notify: Some(notify),
             ..Self::default()
         }
     }
@@ -480,18 +606,75 @@ pub struct State {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "known"
     )]
-    #[serde(rename = "supportedEebusUseCases")]
-    pub supported_eebus_use_cases: Option<Vec<String>>,
+    pub supported_eebus_use_cases: Option<Vec<UseCase>>,
 }
 
-/// Requested state properties. Empty requests a full snapshot.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct Read {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parameters: Vec<String>,
+/// The state properties a read asks for.
+///
+/// ```
+/// use cls_eedi::wire::{Message, Payload, Property, Read};
+///
+/// let read = Message::new("read-1", "operator", Read::only([Property::Limits]));
+/// assert_eq!(Message::decode(&read.encode()?)?, read);
+/// // Encoding refuses an empty selection, because it would ask for everything on the wire.
+/// assert!(Message::new("read-2", "operator", Read::only([])).encode().is_err());
+/// # Ok::<(), cls_eedi::wire::WireError>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Read {
+    /// Every property.
+    #[default]
+    All,
+    /// These properties. Empty after decoding a read that names only unknown ones.
+    Only(Vec<Property>),
+}
+impl Read {
+    /// Ask for the given properties.
+    pub fn only(properties: impl IntoIterator<Item = Property>) -> Self {
+        Self::Only(properties.into_iter().collect())
+    }
+    /// Whether the read covers `property`.
+    pub fn selects(&self, property: Property) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(selected) => selected.contains(&property),
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct ReadData<T> {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    parameters: Option<T>,
+}
+impl Serialize for Read {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let parameters = match self {
+            Self::All => None,
+            Self::Only(selected) => Some(selected),
+        };
+        ReadData { parameters }.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Read {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = ReadData::<Vec<String>>::deserialize(deserializer)?;
+        Ok(match data.parameters {
+            Some(names) if !names.is_empty() => Self::only(
+                Property::ALL
+                    .iter()
+                    .copied()
+                    .filter(|p| names.iter().any(|name| name == p.as_str())),
+            ),
+            _ => Self::All,
+        })
+    }
 }
 
 /// Application outcome. Code zero indicates success.
@@ -513,6 +696,8 @@ pub struct Status {
     )]
     pub timestamp: Option<i64>,
 }
+
+pub(super) const MISPLACED_DIRECTION: &str = "direction outside power.active";
 
 mod power_property {
     use super::*;
@@ -569,7 +754,7 @@ mod power_property {
                 .as_ref()
                 .is_some_and(|p| misplaced(&p.consumption, &p.production))
         {
-            return Err(D::Error::custom("direction outside power.active"));
+            return Err(D::Error::custom(MISPLACED_DIRECTION));
         }
         Ok(Some(
             property

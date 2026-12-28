@@ -1,24 +1,29 @@
 //! Integrate CLS.EEDI controls and metering with an authenticated EEBUS peer.
 //!
-//! Use [`meter_snapshot`] to project complete MGCP or MPC reads. Use
-//! [`crate::metering::controllable_total_power`] to combine signed watt readings
-//! from the provisioned fleet. [`LimitAdapter`] handles LPC and LPP writes.
+//! [`PowerAdapter`] writes LPC and LPP limits and failsafe values. [`meter_snapshot`]
+//! projects complete MGCP or MPC reads. [`crate::metering::controllable_total_power`]
+//! sums the signed watt readings of a fleet.
 //!
-//! Establish the binding and drain earlier session events. Read the complete limit
-//! descriptions and current limit list. The host correlates each incoming reply
-//! by peer endpoints and read counter, leaving both reply events on the guard
-//! engine for [`LimitAdapter::new`]. Forward the prepared datagram promptly. The SPINE time
-//! period starts at equipment receipt. Retain unrelated incoming traffic for the
-//! application and deliver only this session's responses here. After receiving
-//! completion, reclaim the engine with `into_engine` and process buffered traffic
-//! (including discovery and binding changes) before constructing the next adapter.
+//! For each write:
+//!
+//! 1. Establish the binding and process earlier session events.
+//! 2. Read two lists from the peer in full. For a limit these are
+//!    `loadControlLimitDescriptionListData` and `loadControlLimitListData`. For a failsafe
+//!    value they are `deviceConfigurationKeyValueDescriptionListData` and
+//!    `deviceConfigurationKeyValueListData`. Match the replies to your reads and leave both
+//!    reply events in the engine.
+//! 3. Build the adapter, dispatch and send the datagram at once, because the duration
+//!    starts when the equipment receives it.
+//! 4. Hand only this session's answers to the adapter and keep other traffic.
+//! 5. After completion take the engine back with `into_engine` and process the kept traffic,
+//!    such as discovery and binding changes, before the next write.
 //!
 //! ```
-//! use cls_eedi::eebus::{AdapterError, LimitAdapter};
+//! use cls_eedi::eebus::{AdapterError, PowerAdapter};
 //! use cls_eedi::engine::Clock;
 //! use eebus::model::Datagram;
 //!
-//! fn exchange(adapter: &mut LimitAdapter<'_>, id: &str, now: Clock,
+//! fn exchange(adapter: &mut PowerAdapter<'_>, id: &str, now: Clock,
 //!             transport: impl FnOnce(Datagram) -> Datagram) -> Result<(), AdapterError> {
 //!     adapter.dispatch(id, now)?;
 //!     let packet = adapter.poll_transmit().expect("dispatched write");
@@ -32,13 +37,16 @@
 
 use std::time::Duration;
 
-use ::eebus::codec::ElementTag;
 use ::eebus::model::*;
 use ::eebus::spine::{Engine, SpineEvent, DEFAULT_MAX_RESPONSE_DELAY};
-use ::eebus::usecases::limitation::{resolve_writable_limit, Direction, LimitResolutionError};
+use ::eebus::usecases::limitation::{
+    limit_withdrawals, limit_write_data, resolve_writable_limit, Direction, LimitResolutionError,
+    LimitWrite,
+};
+use ::eebus::usecases::{write_entries, WriteError};
 
 use crate::engine::{Clock, EngineError, LocalDevice, Outcome};
-use crate::wire::{Control, Limit, Message};
+use crate::wire::{Control, Limit, Message, Power};
 
 /// Reason a write or a session handoff could not proceed.
 #[derive(Debug, thiserror::Error)]
@@ -49,23 +57,32 @@ pub enum AdapterError {
     SessionBusy,
     #[error("the local client does not hold the required remote binding")]
     Binding,
-    #[error("two fresh full limit-list replies from the selected feature are required")]
+    #[error(
+        "two fresh full replies from the selected feature, matching the control, are required"
+    )]
     Snapshot,
+    /// The peer has no single changeable failsafe value in watts for this direction.
+    #[error("no unique writable failsafe value for this direction")]
+    Failsafe,
     #[error(transparent)]
     Limit(#[from] LimitResolutionError),
-    #[error("one directional limit is required")]
+    /// The SPINE engine sent nothing.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    #[error("one limit or failsafe value in one direction is required")]
     UnsupportedControl,
     #[error("a SPINE write is outstanding; reconcile the local operation if the session closes")]
     Outstanding,
     #[error("this exchange completed; return the engine and process session updates")]
     Completed,
-    #[error("the queued limit expired before dispatch; complete it as rejected")]
+    #[error("the limit ran out before dispatch; complete it as rejected")]
     Expired,
     #[error(transparent)]
     Local(#[from] EngineError),
 }
 
 /// A verified result and the corresponding local protocol transition.
+#[derive(Debug)]
 pub struct Completion {
     pub request_id: String,
     /// Absent for related controls.
@@ -81,24 +98,50 @@ struct Pending {
     result: Option<ErrorNumber>,
 }
 
-/// Exclusively owns the guard engine while a limit may be retried by that engine.
+/// What the peer reported before the write.
+enum Snapshot {
+    Limits(
+        LoadControlLimitDescriptionListData,
+        LoadControlLimitListData,
+    ),
+    Failsafes(
+        DeviceConfigurationKeyValueDescriptionListData,
+        DeviceConfigurationKeyValueListData,
+    ),
+}
+
+/// The one entry of the peer that a control addresses.
+enum Entry {
+    Limit(LoadControlLimitId),
+    Failsafe(DeviceConfigurationKeyId),
+}
+
+/// A power setting in one direction.
+enum Setting<'a> {
+    Limit(&'a Limit),
+    /// Watts.
+    Failsafe(i64),
+}
+
+/// Writes one limit or failsafe value and records the answer of the equipment.
+///
+/// It exclusively owns the guard engine while a write may be retried by that engine.
 /// Drop on timeout or disconnect. This discards queued frames and retransmission
 /// timers. The local journal retains the consumed dispatch for reconciliation.
-pub struct LimitAdapter<'a> {
+pub struct PowerAdapter<'a> {
     local: &'a mut LocalDevice,
     engine: Engine,
     client: FeatureAddress,
     server: FeatureAddress,
-    descriptions: LoadControlLimitDescriptionListData,
-    current: LoadControlLimitListData,
+    snapshot: Snapshot,
     pending: Option<Pending>,
     completed: bool,
 }
 
-impl<'a> LimitAdapter<'a> {
-    /// Bind a SPINE engine holding exactly two complete LoadControl read replies
-    /// (descriptions and current limits) to one authenticated session and route. On
-    /// construction failure the supplied SPINE engine is discarded.
+impl<'a> PowerAdapter<'a> {
+    /// Bind a SPINE engine that holds exactly the two complete replies (descriptions and
+    /// values, both for limits or both for failsafes) to one authenticated session and
+    /// route. On construction failure the supplied SPINE engine is discarded.
     pub fn new(
         local: &'a mut LocalDevice,
         mut engine: Engine,
@@ -121,8 +164,7 @@ impl<'a> LimitAdapter<'a> {
         if engine.poll_timeout().is_some() || engine.poll_transmit().is_some() {
             return Err(AdapterError::SessionBusy);
         }
-        let mut descriptions = None;
-        let mut current = None;
+        let mut replies = Vec::with_capacity(2);
         while let Some(event) = engine.poll_event() {
             let SpineEvent::ReplyReceived {
                 feature,
@@ -133,33 +175,44 @@ impl<'a> LimitAdapter<'a> {
             else {
                 return Err(AdapterError::SessionBusy);
             };
-            if feature != server || is_partial {
+            if feature != server || is_partial || replies.len() == 2 {
                 return Err(AdapterError::Snapshot);
             }
-            match data {
-                CmdData::LoadControlLimitDescriptionListData(list) if descriptions.is_none() => {
-                    descriptions = Some(list)
-                }
-                CmdData::LoadControlLimitListData(list) if current.is_none() => {
-                    current = Some(list)
-                }
-                _ => return Err(AdapterError::Snapshot),
-            }
+            replies.push(data);
         }
+        // The replies may arrive in either order.
+        replies.sort_by_key(|data| {
+            matches!(
+                data,
+                CmdData::LoadControlLimitListData(_)
+                    | CmdData::DeviceConfigurationKeyValueListData(_)
+            )
+        });
+        let mut replies = replies.into_iter();
+        let snapshot = match (replies.next(), replies.next()) {
+            (
+                Some(CmdData::LoadControlLimitDescriptionListData(descriptions)),
+                Some(CmdData::LoadControlLimitListData(values)),
+            ) => Snapshot::Limits(descriptions, values),
+            (
+                Some(CmdData::DeviceConfigurationKeyValueDescriptionListData(descriptions)),
+                Some(CmdData::DeviceConfigurationKeyValueListData(values)),
+            ) => Snapshot::Failsafes(descriptions, values),
+            _ => return Err(AdapterError::Snapshot),
+        };
         Ok(Self {
             local,
             engine,
             client,
             server,
-            descriptions: descriptions.ok_or(AdapterError::Snapshot)?,
-            current: current.ok_or(AdapterError::Snapshot)?,
+            snapshot,
             pending: None,
             completed: false,
         })
     }
 
-    /// Queue one authorized write with its current remaining duration. Discovery
-    /// and binding errors leave the one-shot dispatch authorization available.
+    /// Queue one authorized write, a limit with its remaining duration. Errors about the
+    /// peer or the binding leave the one-shot dispatch authorization available.
     pub fn dispatch(&mut self, request_id: &str, now: Clock) -> Result<MsgCounter, AdapterError> {
         if self.completed {
             return Err(AdapterError::Completed);
@@ -179,8 +232,16 @@ impl<'a> LimitAdapter<'a> {
             .pending()
             .find(|(id, _)| *id == request_id)
             .ok_or(EngineError::Unexpected)?;
-        let (direction, _) = directional(control)?;
-        let limit_id = resolve_writable_limit(&self.descriptions, &self.current, direction)?;
+        let (direction, setting) = directional(control)?;
+        let entry = match (&self.snapshot, setting) {
+            (Snapshot::Limits(descriptions, values), Setting::Limit(_)) => {
+                Entry::Limit(resolve_writable_limit(descriptions, values, direction)?)
+            }
+            (Snapshot::Failsafes(descriptions, values), Setting::Failsafe(_)) => {
+                Entry::Failsafe(writable_failsafe(descriptions, values, direction)?)
+            }
+            _ => return Err(AdapterError::Snapshot),
+        };
         let elapsed = Duration::from_secs(now.elapsed_seconds);
         let delay = self
             .server
@@ -195,11 +256,35 @@ impl<'a> LimitAdapter<'a> {
             .local
             .control_for_dispatch(request_id, now)?
             .ok_or(AdapterError::Expired)?;
-        let (_, limit) = directional(&control)?;
-        let (data, filters) = write(limit_id, direction, limit);
-        let counter =
-            self.engine
-                .write_filtered(&self.server, &self.client, data, filters, elapsed);
+        let (data, withdraw) = match (entry, directional(&control)?.1) {
+            (Entry::Limit(id), Setting::Limit(limit)) => {
+                let write = LimitWrite {
+                    is_active: limit.active,
+                    value: ScaledNumber::whole(limit.value),
+                    duration: limit.duration.map(|s| Duration::from_secs(s.into())),
+                };
+                (
+                    limit_write_data(&write, id, direction),
+                    limit_withdrawals(&write, id),
+                )
+            }
+            (Entry::Failsafe(id), Setting::Failsafe(watts)) => {
+                (failsafe_data(id, watts), Vec::new())
+            }
+            _ => unreachable!("dispatch returns the inspected control"),
+        };
+        let counter = write_entries(
+            &mut self.engine,
+            &self.client,
+            &self.server,
+            data,
+            withdraw,
+            elapsed,
+        )
+        .inspect_err(|_| {
+            // Nothing was sent, so the control may be dispatched again.
+            let _ = self.local.retry(request_id);
+        })?;
         self.pending = Some(Pending {
             id: request_id.into(),
             counter,
@@ -313,67 +398,80 @@ impl<'a> LimitAdapter<'a> {
     }
 }
 
-fn directional(control: &Control) -> Result<(Direction, &Limit), AdapterError> {
-    if control.trust.is_some() || control.failsafes.is_some() || control.notify.is_some() {
-        return Err(AdapterError::UnsupportedControl);
-    }
-    let power = control
-        .limits
-        .as_ref()
-        .ok_or(AdapterError::UnsupportedControl)?;
-    match (&power.consumption, &power.production) {
-        (Some(limit), None) => Ok((Direction::Consumption, limit)),
-        (None, Some(limit)) => Ok((Direction::Production, limit)),
-        _ => Err(AdapterError::UnsupportedControl),
-    }
-}
-
-fn write(id: LoadControlLimitId, direction: Direction, limit: &Limit) -> (CmdData, Vec<Filter>) {
-    let duration = limit.duration;
-    let mut filters = Vec::new();
-    if duration.is_none() {
-        // LPC §3.4.1.4: partial writes preserve omitted fields. Withdraw this
-        // limit's previous end time atomically before applying an open-ended value.
-        filters.push(
-            Filter::delete()
-                .select(FilterSelectors::LoadControlLimitListDataSelectors(
-                    LoadControlLimitListDataSelectors { limit_id: Some(id) },
-                ))
-                .covering(FilterElements::LoadControlLimitDataElements(
-                    LoadControlLimitDataElements {
-                        time_period: Some(TimePeriodElements {
-                            end_time: Some(ElementTag),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                )),
-        );
-    }
-    filters.push(Filter::partial());
-    // LPP §2.8.1 uses non-positive production watts. The wire validator
-    // requires a nonnegative CLS.EEDI magnitude, so negation is representable.
-    let watts = if direction == Direction::Production {
-        -limit.value
-    } else {
-        limit.value
-    };
-    let data = LoadControlLimitData {
-        limit_id: Some(id),
-        is_limit_active: Some(limit.active),
-        value: Some(ScaledNumber::whole(watts)),
-        time_period: duration.map(|s| TimePeriod {
-            end_time: Some(format_iso8601_duration(Duration::from_secs(s.into())).into()),
+/// Failsafe values are nonnegative in both directions (LPC-021, LPP-021), unlike the
+/// active production limit.
+fn failsafe_data(id: DeviceConfigurationKeyId, watts: i64) -> CmdData {
+    let entry = DeviceConfigurationKeyValueData {
+        key_id: Some(id),
+        value: Some(DeviceConfigurationKeyValueValue {
+            scaled_number: Some(ScaledNumber::whole(watts)),
             ..Default::default()
         }),
         ..Default::default()
     };
-    (
-        CmdData::LoadControlLimitListData(LoadControlLimitListData {
-            load_control_limit_data: Some(vec![data]),
-        }),
-        filters,
-    )
+    CmdData::DeviceConfigurationKeyValueListData(DeviceConfigurationKeyValueListData {
+        device_configuration_key_value_data: Some(vec![entry]),
+    })
+}
+
+fn directional(control: &Control) -> Result<(Direction, Setting<'_>), AdapterError> {
+    fn one<T>(power: &Power<T>) -> Option<(Direction, &T)> {
+        match (&power.consumption, &power.production) {
+            (Some(value), None) => Some((Direction::Consumption, value)),
+            (None, Some(value)) => Some((Direction::Production, value)),
+            _ => None,
+        }
+    }
+    let setting = match control {
+        Control {
+            limits: Some(limits),
+            failsafes: None,
+            trust: None,
+            notify: None,
+        } => one(limits).map(|(direction, limit)| (direction, Setting::Limit(limit))),
+        Control {
+            limits: None,
+            failsafes: Some(failsafes),
+            trust: None,
+            notify: None,
+        } => one(failsafes).map(|(direction, watts)| (direction, Setting::Failsafe(*watts))),
+        _ => None,
+    };
+    setting.ok_or(AdapterError::UnsupportedControl)
+}
+
+/// Find the one changeable failsafe value of a direction (LPC and LPP, tables 24 and 25).
+fn writable_failsafe(
+    descriptions: &DeviceConfigurationKeyValueDescriptionListData,
+    values: &DeviceConfigurationKeyValueListData,
+    direction: Direction,
+) -> Result<DeviceConfigurationKeyId, AdapterError> {
+    let name = direction.failsafe_limit_key();
+    let descriptions = descriptions
+        .device_configuration_key_value_description_data
+        .as_deref()
+        .unwrap_or_default();
+    let mut named = descriptions
+        .iter()
+        .filter(|d| d.key_name.as_ref() == Some(&name));
+    let (Some(key), None) = (named.next(), named.next()) else {
+        return Err(AdapterError::Failsafe);
+    };
+    let id = key.key_id.ok_or(AdapterError::Failsafe)?;
+    let same_id = descriptions.iter().filter(|d| d.key_id == Some(id)).count();
+    let mut current = values
+        .device_configuration_key_value_data
+        .iter()
+        .flatten()
+        .filter(|v| v.key_id == Some(id));
+    let (Some(value), None) = (current.next(), current.next()) else {
+        return Err(AdapterError::Failsafe);
+    };
+    let writable = same_id == 1
+        && key.value_type == Some(DeviceConfigurationKeyValueType::ScaledNumber)
+        && key.unit == Some(UnitOfMeasurement::W)
+        && value.is_value_changeable == Some(true);
+    writable.then_some(id).ok_or(AdapterError::Failsafe)
 }
 
 fn matches_endpoint(actual: Option<&FeatureAddress>, expected: &FeatureAddress) -> bool {

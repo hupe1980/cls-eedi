@@ -5,6 +5,7 @@ use cls_eedi::{
         mqtt::{Broker, Session, SessionEvent},
         Role, Routes, Target,
     },
+    wire::{Control, Limit, Message, Power, UseCase},
 };
 use std::{
     error::Error,
@@ -13,82 +14,105 @@ use std::{
 };
 use uuid::Uuid;
 
-fn main() -> Result<(), Box<dyn Error>> {
+const ROUTE: &str = "demo";
+
+struct Equipment {
+    device: LocalDevice,
+    start: Instant,
+}
+
+impl Equipment {
+    fn now(&self) -> Result<Clock, Box<dyn Error>> {
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        Ok(Clock::new(unix.try_into()?, self.start.elapsed().as_secs()))
+    }
+
+    fn handle(&mut self, message: &Message) -> Result<Option<Message>, Box<dyn Error>> {
+        let now = self.now()?;
+        let reply_id = Uuid::new_v4().to_string();
+        match self.device.receive(ROUTE, message, &reply_id, now)? {
+            DeviceEvent::Apply { request_id } => {
+                let control = self.device.control_for_dispatch(&request_id, now)?;
+                let outcome = control.map_or(Outcome::Rejected, apply);
+                Ok(self.device.complete(&request_id, outcome, now)?)
+            }
+            DeviceEvent::Reply(reply) => Ok(Some(*reply)),
+            DeviceEvent::Silent => Ok(None),
+        }
+    }
+}
+
+/// This equipment takes a consumption limit and nothing else.
+fn apply(control: Control) -> Outcome {
+    let Control {
+        limits:
+            Some(Power {
+                consumption: Some(Limit { value, active, .. }),
+                production: None,
+            }),
+        failsafes: None,
+        trust: None,
+        notify: None,
+        ..
+    } = control
+    else {
+        return Outcome::Unsupported;
+    };
+    println!("Simulated equipment received {value} W (active={active})");
+    Outcome::Accepted
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
     let port: u16 = std::env::args()
         .nth(1)
         .ok_or("usage: mqtt_device PORT")?
         .parse()?;
-    let start = Instant::now();
-    let now = || -> Result<Clock, Box<dyn Error>> {
-        Ok(Clock::new(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_secs()
-                .try_into()?,
-            start.elapsed().as_secs(),
-        ))
+    let mut equipment = Equipment {
+        device: LocalDevice::new(ControlPath::ControlBox, ROUTE, "simulated-equipment"),
+        start: Instant::now(),
     };
-    let id = || Uuid::new_v4().to_string();
-    let route = "demo";
+    let broker = Broker::loopback(
+        &Uuid::new_v4().to_string(),
+        Ipv4Addr::LOCALHOST.into(),
+        port,
+    )?;
     let routes = Routes::new(
         "clseedi/to-localdevice/demo",
         "clseedi/from-localdevice/demo",
     )?;
-    let broker = Broker::loopback(&id(), Ipv4Addr::LOCALHOST.into(), port)?;
     let mut session = Session::new(broker, Role::LocalDevice, routes, "simulated-equipment")?;
-    let mut device = LocalDevice::new(
-        ControlPath::ControlBox,
-        route,
-        "simulated-equipment",
-        false,
-        64,
-    );
-    let capabilities = device.capabilities(&id(), vec!["lpc".into()], now()?)?;
     loop {
-        match session.poll(Duration::from_secs(1))? {
-            Some(SessionEvent::Ready) => {
-                session.publish(&Target::Local, &capabilities)?;
+        let reply = match session.next().await {
+            Ok(SessionEvent::Ready) => {
                 println!("Ready for controls on clseedi/to-localdevice/demo");
+                let now = equipment.now()?;
+                let id = Uuid::new_v4().to_string();
+                let supported = vec![UseCase::Lpc];
+                Some(equipment.device.capabilities(&id, supported, now)?)
             }
-            Some(SessionEvent::Message {
+            Ok(SessionEvent::Message {
                 target: Target::Local,
                 message,
-            }) => {
-                let response = match device.receive(route, &message, &id(), now()?)? {
-                    DeviceEvent::Apply { request_id } => {
-                        let current = device.control_for_dispatch(&request_id, now()?)?;
-                        let outcome = match current {
-                            Some(control)
-                                if control.trust.is_none()
-                                    && control.notify.is_none()
-                                    && control.failsafes.is_none() =>
-                            {
-                                if let Some(limit) =
-                                    control.limits.and_then(|limits| limits.consumption)
-                                {
-                                    println!(
-                                        "Simulated equipment received {} W (active={})",
-                                        limit.value, limit.active
-                                    );
-                                    Outcome::Accepted
-                                } else {
-                                    Outcome::Unsupported
-                                }
-                            }
-                            Some(_) => Outcome::Unsupported,
-                            None => Outcome::Rejected,
-                        };
-                        device.complete(&request_id, outcome, now()?)?
-                    }
-                    DeviceEvent::Reply(reply) => Some(*reply),
-                    DeviceEvent::Silent => None,
-                };
-                if let Some(reply) = response {
-                    session.publish(&Target::Local, &reply)?;
-                }
+            }) => equipment.handle(&message).unwrap_or_else(|error| {
+                eprintln!("Ignored message {}: {error}", message.id);
+                None
+            }),
+            Ok(event) => {
+                eprintln!("{event:?}");
+                None
             }
-            Some(SessionEvent::Invalid { error, .. }) => eprintln!("Invalid envelope: {error}"),
-            _ => {}
+            Err(error) => {
+                eprintln!("Session ended: {error}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                session.reconnect()?;
+                None
+            }
+        };
+        if let Some(reply) = reply {
+            if let Err(error) = session.publish(&Target::Local, &reply) {
+                eprintln!("Message {} not sent: {error}", reply.id);
+            }
         }
     }
 }

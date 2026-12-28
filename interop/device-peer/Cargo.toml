@@ -9,3 +9,4 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 cls-eedi = { path = "../..", features = ["mqtt", "aws-lc-rs"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt"] }

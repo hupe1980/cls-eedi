@@ -4,10 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if page %}{% set entry = page %}{% set root = "../../" %}{% elif section.path == "/" %}{% set entry = section %}{% set root = "./" %}{% else %}{% set entry = section %}{% set root = "../" %}{% endif %}
-{% if entry.path == "/" %}{% set title = "CLS.EEDI for Rust | § 14a power limits over EEBUS and MQTT" %}{% else %}{% set title = entry.title ~ " | cls-eedi" %}{% endif %}
+{% if entry.path == "/" %}{% set title = "CLS.EEDI for Rust | § 14a power limits over EEBUS and MQTT" %}{% else %}{% set title = entry.extra.seo_title | default(value=entry.title) ~ " | cls-eedi" %}{% endif %}
 <title>{{ title }}</title>
 <meta name="description" content="{{ entry.description }}">
 <link rel="canonical" href="{{ entry.permalink | safe }}">
+<link rel="alternate" type="text/plain" title="llms.txt" href="{{ config.base_url | safe }}/llms.txt">
 <meta property="og:title" content="{{ title }}">
 <meta property="og:description" content="{{ entry.description }}">
 <meta property="og:url" content="{{ entry.permalink | safe }}">

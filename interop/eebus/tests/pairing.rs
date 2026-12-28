@@ -5,7 +5,7 @@ use cls_eedi::{
     engine::{
         Backend, BackendEvent, Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome,
     },
-    wire::{Control, Message, Pairing, TrustEntry},
+    wire::{Control, Message, Pairing, Property, Read, TrustEntry},
 };
 use eebus::{
     cert::{self, CertParams},
@@ -86,7 +86,7 @@ impl Site {
             .unwrap();
         assert!(
             matches!(self.backend.receive("site", &wire(&ack), "unused", now).unwrap(),
-            BackendEvent::Acknowledged {request_id, error_number: 0} if request_id == id)
+            BackendEvent::Accepted { request_id } if request_id == id)
         );
         (pair, self.device.trust_revision().unwrap())
     }
@@ -95,7 +95,10 @@ impl Site {
         let now = self.now();
         let request = self
             .backend
-            .read(&format!("read-{}", self.tick), vec!["trust".into()])
+            .read(
+                &format!("read-{}", self.tick),
+                Read::only([Property::Trust]),
+            )
             .unwrap();
         let DeviceEvent::Reply(response) = self
             .device
@@ -216,8 +219,8 @@ async fn signed_discovery_through_authenticated_ship_to_backend_readback() {
     let mut secret = [0; 16];
     tls::random(&mut secret).unwrap();
     let mut site = Site {
-        backend: Backend::new("site", "backend", 8),
-        device: LocalDevice::new(ControlPath::ControlBox, "site", "control-unit", false, 8),
+        backend: Backend::new("site", "backend"),
+        device: LocalDevice::new(ControlPath::ControlBox, "site", "control-unit"),
         tick: 0,
     };
     let (pair, revision) = site.replace(Pairing {
@@ -321,8 +324,9 @@ async fn signed_discovery_through_authenticated_ship_to_backend_readback() {
             .unwrap();
     };
     let dial = async {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let mut connection = local
-            .connect_reporting(address, Some(report))
+            .connect_over_reporting(stream, &address.into(), Some(report))
             .await
             .unwrap();
         assert_eq!(connection.peer(), expected_manager);

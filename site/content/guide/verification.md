@@ -1,44 +1,54 @@
 +++
 title = "Interoperability and verification"
-description = "Run the CLS.EEDI, EEBUS and MQTT peer checks, validate the KEO reference messages and measure codec performance."
+description = "Reproduce the CLS.EEDI, EEBUS, MQTT and smart-meter gateway interoperability checks, validate the KEO examples and measure the codec."
 weight = 7
+
+[extra]
+seo_title = "CLS.EEDI interoperability tests"
 +++
 
-## Verify an integration
+Run every command from a checkout.
 
-```sh
-cargo test --locked --features mqtt,eebus-pairing,aws-lc-rs
-cargo doc --locked --no-deps --features mqtt,eebus-pairing,aws-lc-rs --open
-```
+| Command | What it checks | Needs |
+| --- | --- | --- |
+| `just check` | Lint, tests and dependency policy | Cargo, cargo-deny |
+| `just broker` | MQTT over mutual TLS, broker permissions and the gateway channel | Docker, OpenSSL |
+| `just peers` | Exchanges with independent Python peers | Docker, Git, uv |
+| `just recovery` | Restart after a killed process | Python 3 |
 
-Record the device firmware, route assignments, MQTT settings, command and reply IDs, and elapsed time at readback when testing a peer. Redact meter identities and pairing credentials before sharing traces. Keep cross-vendor results attributable to the actual equipment tested. The stable wire profile is pinned to KEO 1.2.0. Experimental tariffs and schedules belong to a separate upstream revision. [KEO release](https://github.com/KEO-cls-eedi/specification/tree/1.2.0)
+[Status](../status/) lists which claim each check proves.
 
-## Reproduce the peer check
+## Test your own equipment
 
-Run `just peers` with Cargo, Git, Docker and uv. It starts a disposable loopback broker and fetches pinned versions of OpenEnergyTwin’s backend and virtual device.
+Record the device firmware, route, MQTT settings, command and reply IDs and the elapsed time at readback. Remove meter identities and pairing secrets before you share a trace. The wire format is KEO 1.2.0. Experimental tariffs and schedules are not included. [KEO release](https://github.com/KEO-cls-eedi/specification/tree/1.2.0)
 
-The uMSB backend issues a 4,200 W consumption ceiling. While that equipment write is pending, it sends a 3,100 W replacement. The local device rejects the replacement with error 3, and uMSB reports `communicationFailure`. Once the first write completes, a state read returns 4,200 W. The first operation receives a successful wire acknowledgement, but the superseded uMSB HTTP transaction has no terminal callback through the subsequent reset. Read device state before retrying an uncertain write. [uMSB scheduler](https://github.com/OpenEnergyTwin/simulation-umsb/blob/6de729c3e1b7a1407892d3f0de9eac4ea449730a/src/scheduler.rs)
+## Python peers
 
-The same suite uses a Python device fixture to request desired controls from the Rust backend. A single confirmed direction returns a correlated reply. With both directions confirmed, Rust reports `EngineError::DesiredState` and retains both limits. The device observes no wire reply within two seconds. The pinned uMSB supports consumption commands only, so it cannot establish how another backend would handle the mixed case.
+`just peers` starts a disposable broker and pinned versions of OpenEnergyTwin's backend (uMSB) and virtual device.
 
-## Exercise the equipment and gateway adapters
+- uMSB sends 4,200 W and, while that write is pending, 3,100 W. The device refuses the second with error 3, and a later read returns 4,200 W.
+- uMSB reports no final result for the first command over HTTP, although the device acknowledged it. Read the device before you retry. [uMSB scheduler](https://github.com/OpenEnergyTwin/simulation-umsb/blob/6de729c3e1b7a1407892d3f0de9eac4ea449730a/src/scheduler.rs)
+- The virtual device applies a timed limit from the Rust backend and clears it at expiry.
+- A probe asks the Rust backend for desired settings. One direction gets a reply. Both directions report `EngineError::DesiredState` and send none.
 
-The EEBUS harness checks limit acceptance, refusal and expiry on software peers, and compares the [evidence](../evidence/) of both control paths. The smart-meter gateway harness carries MQTT across two authenticated TLS connections and verifies the broker’s offline notification after a channel cut.
+## EEBUS and gateway
 
 ```sh
 cargo test --locked --manifest-path interop/eebus/Cargo.toml
 scripts/check-mqtt.sh --with-smgw
 ```
 
+The first command writes limits and failsafe values to EEBUS software peers and compares the [evidence](../evidence/) of both control paths. The second creates its own CA, checks that a broker from a foreign CA and a client without a certificate are refused, and carries MQTT through a simulated smart-meter gateway.
+
+The MQTT session starts clean and uses QoS 1 and Retain As Published, so a device recognizes a retained command. [MQTT 5 standard](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+
 ## Measure the codec
 
-Run `cargo bench --bench codec` on the target machine. The harness decodes a state envelope with 1, 32 and 128 meters, warms the parser, then reports the median and 99th percentile of 2,000 calls per size. It excludes broker latency and equipment response time. The default decoder admits up to 256 KiB, 32 levels of nesting and 256 entries per container. Applications can lower the limits using `Message::decode_with`.
+`cargo bench --bench codec` decodes a state with 1, 32 and 128 meters and prints the median and 99th percentile of 2,000 calls each. The decoder admits 256 KiB, 32 levels of nesting and 256 entries per container. `Message::decode_with` sets lower limits.
 
-For broker verification, run `scripts/check-mqtt.sh` with Docker and OpenSSL available. It creates an ephemeral CA and client credentials, checks trusted mutual TLS as well as rejection of an unrelated CA and a missing client identity, then removes the fixture. The integration uses clean MQTT 5 sessions with QoS 1 and Retain As Published so a device can identify a retained command even on a live subscription. [MQTT 5 standard](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+## Check the KEO examples
 
-## Check the reference examples
-
-Validate the upstream examples against both the JSON Schema and the Rust codec. The script requires Git and uv.
+The script validates the published examples against the JSON Schema and the Rust codec. It needs Git and uv.
 
 ```sh
 git clone --depth 1 --branch 1.2.0 https://github.com/KEO-cls-eedi/specification.git /tmp/keo-cls-eedi-1.2.0

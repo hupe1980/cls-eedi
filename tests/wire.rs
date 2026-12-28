@@ -32,7 +32,7 @@ fn future_minor_ignores_unknown_objects_and_open_vocabulary() {
     let Payload::State(state) = m.payload else {
         panic!()
     };
-    assert_eq!(state.supported_eebus_use_cases.unwrap(), ["lpc"]);
+    assert_eq!(state.supported_eebus_use_cases.unwrap(), [UseCase::Lpc]);
     assert!(state.measurements.unwrap().is_empty());
 }
 
@@ -51,7 +51,7 @@ fn incompatible_ack_retains_kind_for_loop_suppression() {
 
 #[test]
 fn duplicate_and_null_do_not_coalesce_into_valid_values() {
-    // SR-001: enforce budgets and unambiguous input, including ignored extension objects.
+    // Enforce budgets and unambiguous input, including ignored extension objects.
     let raw = serde_json::to_string(&envelope("read", json!({"parameters":["limits"]}))).unwrap();
     let duplicate = raw.replace("\"parameters\":", "\"parameters\":[],\"parame\\u0074ers\":");
     assert_eq!(
@@ -138,7 +138,7 @@ fn status_notify_and_measurement_semantics() {
 
 #[test]
 fn trust_diagnostics_redact_pairing_secrets_and_invalid_fields() {
-    // SR-004: all diagnostic representations reachable from wire decoding redact credentials.
+    // All diagnostic representations reachable from wire decoding redact credentials.
     let secret = "b1".repeat(16);
     let props = json!({"trust":[{"shipPairingService":{"forId":"local","forPar":"a0".repeat(32),"secret":secret}}]});
     let m = decode(envelope("control", props.clone())).unwrap();
@@ -242,17 +242,12 @@ fn error_acknowledgements_require_an_unambiguous_request() {
 
 #[test]
 fn outbound_messages_obey_receiver_budgets() {
-    let read = Read {
-        parameters: vec!["limits".into(); DecodeLimits::default().entries_per_container + 1],
-    };
+    let too_many = DecodeLimits::default().entries_per_container + 1;
+    let read = Read::Only(vec![Property::Limits; too_many]);
     assert!(Message::new("r", "b", Payload::Read(read))
         .encode()
         .is_err());
-    let read = Message::new(
-        "x".repeat(MAX_MESSAGE_BYTES),
-        "b",
-        Payload::Read(Read::default()),
-    );
+    let read = Message::new("x".repeat(MAX_MESSAGE_BYTES), "b", Payload::Read(Read::All));
     assert_eq!(read.encode(), Err(WireError::TooLarge));
 }
 
@@ -410,7 +405,7 @@ fn misplaced_power_directions_are_refused_not_read_as_empty() {
                 }
                 let v = envelope(kind, data);
                 let err = decode(v.clone()).unwrap_err();
-                assert!(err.to_string().contains(property), "{err}");
+                assert!(err.to_string().contains("power.active"), "{err}");
                 if kind == "control" {
                     assert_eq!(failure_code(&v), Some(1));
                     let direct = serde_json::from_value::<Control>(json!({ property: body }));

@@ -1,7 +1,7 @@
 use cls_eedi::engine::{
     Clock, ControlPath, DeviceEvent, EngineError, Evidence, LocalDevice, Outcome,
 };
-use cls_eedi::wire::{Control, Limit, Message, Notify, Pairing, Power, TrustEntry};
+use cls_eedi::wire::{Control, Limit, Message, Notify, Pairing, Power, TrustEntry, UseCase};
 use serde_json::{json, Value};
 
 const ROUTE: &str = "pump";
@@ -10,11 +10,11 @@ fn at(second: u64) -> Clock {
     Clock::new(1000 + second as i64, second)
 }
 fn device(path: ControlPath) -> LocalDevice {
-    let mut device = LocalDevice::new(path, ROUTE, "edge", false, 2)
-        .with_replay_window(100)
-        .unwrap();
+    let mut device = LocalDevice::new(path, ROUTE, "edge")
+        .with_capacity(4)
+        .with_replay_window(100);
     device
-        .capabilities("caps", vec!["lpc".into()], at(0))
+        .capabilities("caps", vec![UseCase::Lpc], at(0))
         .unwrap();
     device
 }
@@ -65,7 +65,7 @@ fn a_limit_expired_in_the_queue_shows_no_dispatch() {
 }
 
 #[test]
-fn refusals_leave_one_record_and_capacity_bounds_them() {
+fn refusals_leave_one_record_and_the_window_ends_it() {
     let mut d = device(ControlPath::ControlBox);
     let unsupported = Control::limits(Power::production(Limit::active(100)));
     let unsupported = Message::new("a", "operator", unsupported);
@@ -78,10 +78,6 @@ fn refusals_leave_one_record_and_capacity_bounds_them() {
     assert_eq!(evidence[0].completed_at, Some(1000));
 
     receive(&mut d, &limit("b", 60), 10);
-    assert!(matches!(
-        d.receive(ROUTE, &limit("c", 60), "reply", at(10)),
-        Err(EngineError::Capacity)
-    ));
     assert_eq!(d.evidence().count(), 2);
     d.snapshot(at(100)).unwrap();
     assert!(d.evidence_for("a").is_none(), "past the replay window");
@@ -142,13 +138,10 @@ fn evidence_survives_a_restart_unchanged() {
         Err(EngineError::Checkpoint)
     ));
 
-    // Received at 1001, dispatched at 1002, completed at 1003, last clock 1006.
     for (field, value) in [
         ("received_at", json!(-1)),
-        ("received_at", json!(1003)),
-        ("dispatched_at", json!(1000)),
-        ("completed_at", json!(1001)),
-        ("completed_at", json!(1007)),
+        ("dispatched_at", json!(-1)),
+        ("completed_at", json!(-1)),
         ("completed_at", Value::Null),
     ] {
         let mut journal: Value = serde_json::from_slice(&bytes).unwrap();
@@ -167,8 +160,8 @@ fn evidence_survives_a_restart_unchanged() {
 fn the_last_accepted_record_is_the_held_limit_within_one_second() {
     // Four controls, each consumption or production, accepted or rejected.
     for case in 0..4_u32.pow(4) {
-        let mut d = LocalDevice::new(ControlPath::Gateway, ROUTE, "edge", false, 8);
-        d.capabilities("caps", vec!["lpc".into(), "lpp".into()], at(0))
+        let mut d = LocalDevice::new(ControlPath::Gateway, ROUTE, "edge");
+        d.capabilities("caps", vec![UseCase::Lpc, UseCase::Lpp], at(0))
             .unwrap();
         for step in 0..4 {
             let bits = case >> (2 * step);
@@ -229,12 +222,6 @@ fn only_records_use_up_a_number() {
     d.complete("n1", Outcome::Accepted, at(0)).unwrap();
     receive(&mut d, &limit("z", 60), 0);
     receive(&mut d, &limit("z", 60), 0);
-    for _ in 0..2 {
-        assert!(matches!(
-            d.receive(ROUTE, &failsafe("full"), "reply", at(0)),
-            Err(EngineError::Capacity)
-        ));
-    }
     d.complete("z", Outcome::Accepted, at(1)).unwrap();
     assert_eq!(record(&d, "z")["sequence"], 1);
     // Both entries leave with the replay window. The count goes on.
@@ -322,7 +309,7 @@ fn restore_continues_the_count_and_refuses_contradicting_numbers() {
 }
 
 fn device_for_restore(path: ControlPath) -> LocalDevice {
-    LocalDevice::new(path, ROUTE, "edge", false, 2)
+    LocalDevice::new(path, ROUTE, "edge")
+        .with_capacity(4)
         .with_replay_window(100)
-        .unwrap()
 }

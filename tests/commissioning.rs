@@ -3,7 +3,7 @@ use cls_eedi::{
     engine::{
         Clock, ControlPath, DeviceEvent, EngineError, InstalledCertificate, LocalDevice, Outcome,
     },
-    wire::{Control, Message, Pairing, Payload, Read, TrustEntry},
+    wire::{Control, Message, Pairing, Payload, Property, Read, TrustEntry, UseCase},
 };
 
 const ROUTE: &str = "controller";
@@ -11,9 +11,7 @@ fn now(t: u64) -> Clock {
     Clock::new(100 + t as i64, t)
 }
 fn local() -> LocalDevice {
-    LocalDevice::new(ControlPath::ControlBox, ROUTE, "edge", false, 8)
-        .with_replay_window(2)
-        .unwrap()
+    LocalDevice::new(ControlPath::ControlBox, ROUTE, "edge").with_replay_window(2)
 }
 fn direct(ski: &str) -> TrustEntry {
     TrustEntry {
@@ -51,17 +49,11 @@ fn request(id: &str, entries: Vec<TrustEntry>) -> Message {
 fn receive(d: &mut LocalDevice, message: &Message, t: u64) -> DeviceEvent {
     d.receive(ROUTE, message, "response", now(t)).unwrap()
 }
-fn read(parameters: &[&str]) -> Message {
-    Message::new(
-        "read",
-        "backend",
-        Payload::Read(Read {
-            parameters: parameters.iter().map(|p| p.to_string()).collect(),
-        }),
-    )
+fn read(read: Read) -> Message {
+    Message::new("read", "backend", read)
 }
 fn state(d: &mut LocalDevice, t: u64) -> Vec<TrustEntry> {
-    let DeviceEvent::Reply(reply) = receive(d, &read(&["trust"]), t) else {
+    let DeviceEvent::Reply(reply) = receive(d, &read(Read::only([Property::Trust])), t) else {
         panic!("expected state")
     };
     let Payload::State(state) = reply.payload else {
@@ -213,14 +205,14 @@ fn sr_002_pairing_progress_preserves_original_credentials_and_rejects_stale_resu
 
 #[test]
 fn sr_003_subsequent_full_read_omits_trust_and_explicit_reads_get_code_two() {
-    let mut child = LocalDevice::new(ControlPath::ControlBox, ROUTE, "eebus-target", true, 0);
+    let mut child = LocalDevice::new(ControlPath::ControlBox, ROUTE, "eebus-target").subsequent();
     child
-        .capabilities("available", vec!["lpc".into()], now(0))
+        .capabilities("available", vec![UseCase::Lpc], now(0))
         .unwrap();
     assert!(child.initialize_trust(vec![pairing()]).is_err());
     for query in [
-        read(&["trust"]),
-        read(&["limits", "trust"]),
+        read(Read::only([Property::Trust])),
+        read(Read::only([Property::Limits, Property::Trust])),
         request("clear", vec![]),
     ] {
         let DeviceEvent::Reply(reply) = receive(&mut child, &query, 0) else {
@@ -229,7 +221,10 @@ fn sr_003_subsequent_full_read_omits_trust_and_explicit_reads_get_code_two() {
         assert_eq!(reply.relation.as_deref(), Some(query.id.as_str()));
         assert!(matches!(reply.payload,Payload::Ack(a) if a.error_number==2));
     }
-    for query in [read(&[]), read(&["supportedEebusUseCases"])] {
+    for query in [
+        read(Read::All),
+        read(Read::only([Property::SupportedEebusUseCases])),
+    ] {
         let DeviceEvent::Reply(reply) = receive(&mut child, &query, 0) else {
             panic!()
         };
@@ -237,7 +232,7 @@ fn sr_003_subsequent_full_read_omits_trust_and_explicit_reads_get_code_two() {
             panic!()
         };
         assert!(s.trust.is_none());
-        assert_eq!(s.supported_eebus_use_cases.unwrap(), ["lpc"]);
+        assert_eq!(s.supported_eebus_use_cases.unwrap(), [UseCase::Lpc]);
     }
     let query = child.read_control("desired-read").unwrap();
     let bad_reply = request("related", vec![pairing()]).related_to(query.id);

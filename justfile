@@ -38,10 +38,9 @@ test:
     cargo test --locked --features mqtt,eebus-pairing,ring
     cargo test --locked --manifest-path interop/eebus/Cargo.toml
 
-# Build and test on the declared rust-version (1.88) and the mqtt floor (1.89).
+# Build and test on the declared rust-version.
 msrv:
-    cargo +1.88 test --locked --features eebus-pairing,aws-lc-rs
-    cargo +1.89 check --locked --features mqtt,ring --all-targets
+    cargo +1.88 test --locked --features mqtt,eebus-pairing,aws-lc-rs
 
 # Check advisories, licences and sources of every lock file.
 deny:

@@ -2,27 +2,26 @@
 //!
 //! Use [Message::decode] at the trust boundary. Its budgets include unknown extension
 //! fields. Explicit nulls are rejected for typed fields and duplicate keys are rejected
-//! throughout a message. Deserializing a payload struct directly skips these checks,
-//! except the power-property nesting check.
+//! throughout a message. Unknown properties, use cases and meter sources are dropped.
+//! Deserializing a payload struct directly skips these checks, except the
+//! power-property nesting check.
 
 mod decimal;
+mod json;
 mod object;
 mod trust_report;
 mod types;
 mod validation;
 
 pub use trust_report::{TrustReport, TrustSummary};
+use types::MISPLACED_DIRECTION;
 pub use types::*;
-use validation::{enforce_collection_budget, known_source, require, validate_payload};
+use validation::{enforce_collection_budget, require, validate_payload};
 
 use object::Node;
 use semver::Version;
-use serde::{
-    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
-};
-use serde_json::value::RawValue;
-use std::{collections::BTreeMap, fmt};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fmt;
 
 /// Maximum payload accepted by the default codec, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
@@ -168,14 +167,7 @@ impl Message {
         if bytes.len() > limits.bytes {
             return Err(WireError::TooLarge.into());
         }
-        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let root = deserializer
-            .deserialize_map(CheckedJson {
-                limits: &limits,
-                depth: 0,
-            })
-            .map_err(|_| WireError::InvalidJson)?;
-        deserializer.end().map_err(|_| WireError::InvalidJson)?;
+        let root = json::read(bytes, limits).ok_or(WireError::InvalidJson)?;
         let Node::Object(mut fields) = root else {
             return Err(WireError::Field("envelope").into());
         };
@@ -233,38 +225,21 @@ impl Message {
                     Node::Object(m) => m
                         .get("source")
                         .and_then(Node::as_str)
-                        .is_none_or(known_source),
+                        .is_none_or(|s| MeterSource::ALL.iter().any(|known| known.as_str() == s)),
                     _ => true,
                 });
             }
         }
-        if matches!(envelope.kind, Kind::Control | Kind::State) {
-            reject_misplaced_directions(&data)?;
-        }
         let data = Node::Object(data);
-        let mut payload = match envelope.kind {
+        let payload = match envelope.kind {
             Kind::Control => Payload::Control(typed(data, "control")?),
             Kind::Ack => Payload::Ack(typed(data, "ack")?),
-            Kind::State => {
-                let mut state: State = typed(data, "state")?;
-                if let Some(items) = &mut state.supported_eebus_use_cases {
-                    items.retain(|s| matches!(s.as_str(), "lpc" | "lpp" | "mgcp" | "mpc"));
-                }
-                Payload::State(state)
-            }
+            Kind::State => Payload::State(typed(data, "state")?),
             Kind::Read => Payload::Read(typed(data, "read")?),
             Kind::LocalDeviceStatus => {
                 Payload::LocalDeviceStatus(typed(data, "localDeviceStatus")?)
             }
         };
-        let notify = match &mut payload {
-            Payload::Control(c) => c.notify.as_mut(),
-            Payload::State(s) => s.notify.as_mut(),
-            _ => None,
-        };
-        if let Some(sources) = notify.and_then(|n| n.source.as_mut()) {
-            sources.retain(|s| known_source(s));
-        }
         validate_payload(&payload, envelope.relation.is_some())?;
         Ok(Self {
             id: std::mem::take(&mut envelope.id),
@@ -279,6 +254,10 @@ impl Message {
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
         enforce_collection_budget(&self.payload, DecodeLimits::default().entries_per_container)?;
         self.validate()?;
+        // An empty list would ask for everything on the wire.
+        if let Payload::Read(Read::Only(names)) = &self.payload {
+            require(!names.is_empty(), "read parameters")?;
+        }
         #[derive(Serialize)]
         struct OutboundData<'a> {
             protocol: String,
@@ -344,29 +323,13 @@ impl std::io::Write for BoundedOutput {
 }
 
 fn typed<T: DeserializeOwned>(node: Node, field: &'static str) -> Result<T, WireError> {
-    T::deserialize(node).map_err(|_| WireError::Field(field))
-}
-/// KEO 1.2.0 would ignore `limits.consumption` as an unknown member, so a misplaced
-/// direction would read as "no limit". Library policy rejects it (schema code 1).
-fn reject_misplaced_directions(data: &BTreeMap<String, Node>) -> Result<(), WireError> {
-    for (property, error) in [
-        ("limits", "limits direction outside power.active"),
-        ("failsafes", "failsafes direction outside power.active"),
-    ] {
-        let Some(Node::Object(outer)) = data.get(property) else {
-            continue;
-        };
-        let power = match outer.get("power") {
-            Some(Node::Object(power)) => Some(power),
-            _ => None,
-        };
-        let misplaced = [Some(outer), power]
-            .into_iter()
-            .flatten()
-            .any(|level| level.contains_key("consumption") || level.contains_key("production"));
-        require(!misplaced, error)?;
-    }
-    Ok(())
+    T::deserialize(node).map_err(|e| {
+        WireError::Field(if e.to_string() == MISPLACED_DIRECTION {
+            MISPLACED_DIRECTION
+        } else {
+            field
+        })
+    })
 }
 fn parse_version(value: Option<Node>) -> Result<Version, WireError> {
     value
@@ -375,71 +338,4 @@ fn parse_version(value: Option<Node>) -> Result<Version, WireError> {
         .filter(|s| s.len() <= 256)
         .and_then(|s| Version::parse(s).ok())
         .ok_or(WireError::Field("protocol"))
-}
-/// SR-001: inspect every object before conversion to serde_json's map, where a second
-/// insertion could otherwise erase evidence of duplicate input.
-#[derive(Clone, Copy)]
-struct CheckedJson<'a> {
-    limits: &'a DecodeLimits,
-    depth: usize,
-}
-impl<'de> DeserializeSeed<'de> for CheckedJson<'_> {
-    type Value = Node;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Node, D::Error> {
-        if self.depth > self.limits.depth.min(96) {
-            return Err(de::Error::custom("nesting limit"));
-        }
-        // RawValue keeps the JSON token kind and the exact numeric lexeme.
-        let raw = <&RawValue>::deserialize(d)?;
-        let token = raw.get();
-        let mut parser = serde_json::Deserializer::from_str(token);
-        match token.as_bytes()[0] {
-            b'{' => parser.deserialize_map(self),
-            b'[' => parser.deserialize_seq(self),
-            b'"' => String::deserialize(&mut parser).map(Node::String),
-            b't' => Ok(Node::Bool(true)),
-            b'f' => Ok(Node::Bool(false)),
-            b'n' => Ok(Node::Null),
-            _ => Ok(decimal::number(token)),
-        }
-        .map_err(de::Error::custom)
-    }
-}
-impl<'de> Visitor<'de> for CheckedJson<'_> {
-    type Value = Node;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a bounded JSON container")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
-        let child = Self {
-            depth: self.depth + 1,
-            ..self
-        };
-        let mut items = Vec::new();
-        while items.len() < self.limits.entries_per_container {
-            match seq.next_element_seed(child)? {
-                Some(item) => items.push(item),
-                None => return Ok(Node::Array(items)),
-            }
-        }
-        if seq.next_element::<de::IgnoredAny>()?.is_some() {
-            return Err(de::Error::custom("array limit"));
-        }
-        Ok(Node::Array(items))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        let child = Self {
-            depth: self.depth + 1,
-            ..self
-        };
-        let mut items = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if items.len() == self.limits.entries_per_container || items.contains_key(&key) {
-                return Err(de::Error::custom("duplicate key or object limit"));
-            }
-            items.insert(key, map.next_value_seed(child)?);
-        }
-        Ok(Node::Object(items))
-    }
 }

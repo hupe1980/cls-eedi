@@ -2,6 +2,9 @@
 title = "Delivery evidence"
 description = "Show that a § 14a power limit reached an EEBUS device through a control box or a smart-meter gateway, which limit held, and whether a record is missing."
 weight = 5
+
+[extra]
+seo_title = "Prove delivery of a § 14a power limit"
 +++
 
 A local device keeps one evidence record for every power limit and failsafe setting it admits. The record says what arrived, when it arrived, when it went to the equipment and what the equipment answered.
@@ -19,7 +22,7 @@ Name the path when you create the device. The wire protocol does not carry it, s
 use cls_eedi::engine::{ControlPath, LocalDevice};
 
 let route = "site-7/heat-pump";
-let device = LocalDevice::new(ControlPath::Gateway, route, "gateway", true, 64);
+let device = LocalDevice::new(ControlPath::Gateway, route, "gateway");
 ```
 
 A gateway that controls EEBUS devices without a control box was first certified by the BSI on 18 December 2026. [ZfK report (German)](https://www.zfk.de/digitalisierung/it/digitalisierungs-ticker-update-zur-smarten-energiewelt)
@@ -64,11 +67,13 @@ Numbers start at 1 for each device and have no gap. If 7 and 9 are in your expor
 
 ## How long is evidence kept?
 
-Records are part of the device checkpoint and survive a restart. They leave with the replay window, 24 hours unless you set `with_replay_window`. Export completed records before that, and only after you stored a checkpoint: a restart without it assigns the same numbers again. A repeated delivery adds no record.
+Records are part of the device checkpoint and survive a restart. The device keeps them for 24 hours and holds at most 256 controls. When a new control needs room, the oldest answered one leaves early. Change this with `with_replay_window` and `with_capacity`.
+
+A German grid operator has to keep the proof for at least two years ([BNetzA BK6-22-300](https://www.bundesnetzagentur.de/DE/Beschlusskammern/1_GZ/BK6-GZ/2022/BK6-22-300/Beschluss/BK6-22-300_Beschluss_20231127.pdf), Annex 1, no. 7.3). The device does not do this for you: export each completed record to your own store, after you stored a checkpoint. A restart without that checkpoint assigns the same numbers again. A repeated delivery adds no record.
 
 ## What does it not prove?
 
 - **Physical power.** The equipment accepted a ceiling. Use [meter readings](../metering/) for the measured effect.
 - **Failsafe periods.** Equipment that loses the heartbeat falls back to its failsafe value on its own, and the last accepted limit no longer describes what it holds. The local device does not see this start or end. The record shows the accepted setting; take the period from the equipment or your heartbeat log.
 - **Origin.** Records are not signed. Protect the store you export them to.
-- **Messages that were never admitted.** A malformed message, a wrong route or an exhausted capacity returns an error and leaves no record.
+- **Messages that were never admitted.** A malformed message, a wrong route or a control that overlaps a pending one leaves no record.

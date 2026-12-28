@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0
+
+Breaking: a device never jams, the MQTT session is asynchronous and late commands are dropped.
+
+Upgrade for security: `eebus` before 0.20 accepts a peer that claims another peer's SKI. Uses `eebus` 0.22.
+
+- **Device.** A full memory drops the oldest answered control instead of refusing new ones. Steps of the wall clock no longer stop a device or backend, or prevent a restore.
+- `LocalDevice::retry` releases one more dispatch after you found that the equipment did not apply a control.
+- `LocalDevice::new` takes `(path, route, source)`. Set the rest with `subsequent`, `with_capacity` and `with_replay_window`. `Backend::new` takes `(route, source)`.
+- `BackendEvent::Acknowledged` is now `Accepted` or `Refused`.
+- **MQTT.** `Session::next` is `async` and cancel-safe and replaces `poll`. `disconnect` is `async`.
+- The session ends within 30 seconds when packets are held back, drops commands that may be older, and refuses a broker that weakens the keep-alive. Backend messages expire after 60 seconds.
+- Refused publications are `SessionEvent::Rejected`. Every `Error` from the session means that the connection is gone; `publish` has its own `PublishError`.
+- `SessionEvent::Undelivered` names the message and target that the broker did not deliver.
+- **EEBUS.** `PowerAdapter` replaces `LimitAdapter`. It also writes failsafe values, and serves equipment that takes no partial writes.
+- **Types.** `Property`, `UseCase` and `MeterSource` replace strings. `Read` is `All` or `Only`. A read of unknown properties returns nothing.
+- Decoding takes about a third of the time.
+- All features need Rust 1.88.
+- Checkpoints use a new format. Settle pending operations before you upgrade; 0.5 checkpoints are refused.
+
 ## 0.5.0
 
 Breaking: evidence is numbered and covers failsafe settings.

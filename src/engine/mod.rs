@@ -9,16 +9,21 @@ mod backend;
 mod device;
 mod evidence;
 mod observations;
+mod timeline;
 
 pub use backend::{Backend, BackendEvent};
 pub use device::{DeviceEvent, InstalledCertificate, LocalDevice, Outcome};
 pub use evidence::{ControlPath, Evidence};
 use serde::{Deserialize, Serialize};
 
-use crate::wire::{Control, Message, Payload, Power, State, WireError};
+use crate::wire::{Control, Message, Payload, Power, Property, State, WireError};
+use timeline::Timeline;
 
-/// Synchronized UTC and monotonic seconds sampled together by the application.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+/// UTC and monotonic seconds sampled together by the application.
+///
+/// The monotonic part decides order and expiry. UTC labels records and measures the time
+/// between a checkpoint and its restore. It may step in either direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
     /// Seconds since the Unix epoch.
     pub unix_seconds: i64,
@@ -27,7 +32,7 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// Construct a clock sample. The engine rejects negative UTC or regressing elapsed time.
+    /// Construct a clock sample. The engines reject negative UTC and regressing elapsed time.
     pub const fn new(unix_seconds: i64, elapsed_seconds: u64) -> Self {
         Self {
             unix_seconds,
@@ -48,7 +53,7 @@ pub enum EngineError {
     /// Another operation for this property, or another read, is in flight.
     #[error("a conflicting request is already in flight")]
     Busy,
-    /// Capacity is exhausted. No existing pending operation was evicted.
+    /// More meters than one state message can carry, or a counter reached its end.
     #[error("engine capacity exhausted")]
     Capacity,
     /// Repeated IDs with different content cannot share a completion.
@@ -57,11 +62,11 @@ pub enum EngineError {
     /// Equipment may already have acted. Reconcile its observed outcome before completion.
     #[error("equipment outcome requires reconciliation")]
     ReconciliationRequired,
-    /// The caller must supply synchronized UTC and a monotonic elapsed clock.
-    #[error("clock regressed or deadline cannot be represented")]
+    /// The monotonic clock went back, UTC is negative or a deadline is out of range.
+    #[error("monotonic clock regressed or deadline cannot be represented")]
     Clock,
     /// Stored state is damaged, from an unsupported revision or for a different route.
-    #[error("invalid device checkpoint")]
+    #[error("invalid checkpoint")]
     Checkpoint,
     /// Trust readback must contain the certificate's SKI supplied by the equipment.
     #[error("a verified trust readback is required")]
@@ -161,35 +166,31 @@ impl Deadlines {
     }
 }
 
-const FIELDS: [&str; 6] = [
-    "limits",
-    "failsafes",
-    "trust",
-    "notify",
-    "measurements",
-    "supportedEebusUseCases",
-];
+/// Meters one state message can carry.
+const MAX_METERS: usize = 256;
 
-fn filter_state(mut state: State, fields: &[String]) -> State {
-    if !fields.is_empty() {
-        for field in FIELDS {
-            if !fields.iter().any(|f| f == field) {
-                clear_field(&mut state, field);
-            }
-        }
+fn has(state: &State, property: Property) -> bool {
+    match property {
+        Property::Limits => state.limits.is_some(),
+        Property::Failsafes => state.failsafes.is_some(),
+        Property::Trust => state.trust.is_some(),
+        Property::Notify => state.notify.is_some(),
+        Property::Measurements => state.measurements.is_some(),
+        Property::SupportedEebusUseCases => state.supported_eebus_use_cases.is_some(),
     }
-    state
 }
 
-fn clear_field(state: &mut State, field: &str) {
-    match field {
-        "limits" => state.limits = None,
-        "failsafes" => state.failsafes = None,
-        "trust" => state.trust = None,
-        "notify" => state.notify = None,
-        "measurements" => state.measurements = None,
-        "supportedEebusUseCases" => state.supported_eebus_use_cases = None,
-        _ => {}
+/// Take over one property, including its absence.
+fn replace(state: &mut State, input: &State, property: Property) {
+    match property {
+        Property::Limits => state.limits.clone_from(&input.limits),
+        Property::Failsafes => state.failsafes.clone_from(&input.failsafes),
+        Property::Trust => state.trust.clone_from(&input.trust),
+        Property::Notify => state.notify.clone_from(&input.notify),
+        Property::Measurements => state.measurements.clone_from(&input.measurements),
+        Property::SupportedEebusUseCases => state
+            .supported_eebus_use_cases
+            .clone_from(&input.supported_eebus_use_cases),
     }
 }
 

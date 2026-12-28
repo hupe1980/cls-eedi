@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use cls_eedi::{
-    eebus::{AdapterError, LimitAdapter},
+    eebus::{AdapterError, PowerAdapter},
     engine::{Clock, ControlPath, EngineError, LocalDevice},
-    wire::{Control, Limit, Message, Payload, Power},
+    wire::{Control, Limit, Message, Payload, Power, UseCase},
 };
 use eebus::{
     model::{
@@ -13,7 +13,7 @@ use eebus::{
         FeatureAddress, FeatureType, Function, Header, LoadControlLimitId, MsgCounter, ResultData,
         Role,
     },
-    spine::{Engine, LocalDevice as SpineDevice, LocalEntity, LocalFeature},
+    spine::{Engine, LocalDevice as SpineDevice, LocalEntity, LocalFeature, Operations},
     usecases::limitation::{self, Direction},
 };
 
@@ -45,19 +45,27 @@ fn fixture_with_current(
 fn fixture_with_reply(
     desc: CmdData,
     current: Option<Vec<model::LoadControlLimitData>>,
+    edit: impl FnMut(&mut Datagram),
+) -> (Engine, FeatureAddress, FeatureAddress) {
+    let current = current.map(|entries| {
+        CmdData::LoadControlLimitListData(model::LoadControlLimitListData {
+            load_control_limit_data: Some(entries),
+        })
+    });
+    session(limitation::load_control_feature(2), desc, current, edit)
+}
+
+fn session(
+    mut feature: LocalFeature,
+    descriptions: CmdData,
+    current: Option<CmdData>,
     mut edit: impl FnMut(&mut Datagram),
 ) -> (Engine, FeatureAddress, FeatureAddress) {
-    let mut feature = limitation::load_control_feature(2);
-    feature.set_data(desc).unwrap();
-    let read_current = current.is_some();
-    if let Some(entries) = current {
-        feature
-            .set_data(CmdData::LoadControlLimitListData(
-                model::LoadControlLimitListData {
-                    load_control_limit_data: Some(entries),
-                },
-            ))
-            .unwrap();
+    let mut functions = vec![Function::from(descriptions.key())];
+    feature.set_data(descriptions).unwrap();
+    if let Some(current) = current {
+        functions.push(Function::from(current.key()));
+        feature.set_data(current).unwrap();
     }
     let mut remote = SpineDevice::new("i:200", "inverter", DeviceType::Inverter).unwrap();
     remote
@@ -78,7 +86,6 @@ fn fixture_with_reply(
         .unwrap();
     let client = local.address_of(&[1], 3);
     let mut guard = Engine::new(local);
-    guard.request_binding(&client, &server, Duration::ZERO);
     let mut exchange = |guard: &mut Engine| {
         while let Some(frame) = guard.poll_transmit() {
             peer.handle_datagram(&frame, Duration::ZERO);
@@ -90,28 +97,24 @@ fn fixture_with_reply(
             }
         }
     };
+    // Detailed discovery tells the guard which writes the peer takes.
+    guard.discover(server.device.as_ref().unwrap(), Duration::ZERO);
+    exchange(&mut guard);
+    guard.request_binding(&client, &server, Duration::ZERO);
     exchange(&mut guard);
     while guard.poll_event().is_some() {}
-    guard.read(
-        &server,
-        &client,
-        Function::LoadControlLimitDescriptionListData,
-        Duration::ZERO,
-    );
-    if read_current {
-        guard.read(
-            &server,
-            &client,
-            Function::LoadControlLimitListData,
-            Duration::ZERO,
-        );
+    for function in functions {
+        guard.read(&server, &client, function, Duration::ZERO);
     }
     exchange(&mut guard);
     (guard, client, server)
 }
 
 fn desc() -> CmdData {
-    let mut desc = limitation::limit_description(Direction::Production);
+    let config = limitation::CsConfig::new(0, Duration::from_secs(7200));
+    let system = limitation::ControllableSystem::new(config, Duration::ZERO).unwrap();
+    let systems = limitation::Systems::one(Direction::Production, system);
+    let mut desc = limitation::limit_descriptions(&systems);
     let CmdData::LoadControlLimitDescriptionListData(list) = &mut desc else {
         unreachable!()
     };
@@ -120,10 +123,214 @@ fn desc() -> CmdData {
     desc
 }
 
-fn device(active: bool, watts: i64) -> LocalDevice {
-    let mut device = LocalDevice::new(ControlPath::ControlBox, "inverter", "controller", true, 8);
+fn failsafe_lists() -> (
+    Vec<model::DeviceConfigurationKeyValueDescriptionData>,
+    Vec<model::DeviceConfigurationKeyValueData>,
+) {
+    let watts = |id, direction: Direction| model::DeviceConfigurationKeyValueDescriptionData {
+        key_id: Some(model::DeviceConfigurationKeyId(id)),
+        key_name: Some(direction.failsafe_limit_key()),
+        value_type: Some(model::DeviceConfigurationKeyValueType::ScaledNumber),
+        unit: Some(model::UnitOfMeasurement::W),
+        ..Default::default()
+    };
+    let held = |id, watts| model::DeviceConfigurationKeyValueData {
+        key_id: Some(model::DeviceConfigurationKeyId(id)),
+        value: Some(model::DeviceConfigurationKeyValueValue {
+            scaled_number: Some(model::ScaledNumber::whole(watts)),
+            ..Default::default()
+        }),
+        is_value_changeable: Some(true),
+    };
+    (
+        vec![
+            watts(7, Direction::Consumption),
+            watts(8, Direction::Production),
+        ],
+        vec![held(7, 4200), held(8, 3000)],
+    )
+}
+
+fn failsafe_session(
+    descriptions: Vec<model::DeviceConfigurationKeyValueDescriptionData>,
+    values: Vec<model::DeviceConfigurationKeyValueData>,
+    operations: Operations,
+) -> (Engine, FeatureAddress, FeatureAddress) {
+    let feature = LocalFeature::new(2, FeatureType::DeviceConfiguration, Role::Server)
+        .with_function(
+            Function::DeviceConfigurationKeyValueDescriptionListData,
+            Operations::read(),
+        )
+        .with_function(Function::DeviceConfigurationKeyValueListData, operations);
+    let descriptions = CmdData::DeviceConfigurationKeyValueDescriptionListData(
+        model::DeviceConfigurationKeyValueDescriptionListData {
+            device_configuration_key_value_description_data: Some(descriptions),
+        },
+    );
+    let values =
+        CmdData::DeviceConfigurationKeyValueListData(model::DeviceConfigurationKeyValueListData {
+            device_configuration_key_value_data: Some(values),
+        });
+    session(feature, descriptions, Some(values), |_| {})
+}
+
+fn failsafe_device(watts: i64) -> LocalDevice {
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "inverter", "controller");
     device
-        .capabilities("caps", vec!["lpp".into()], clock(0))
+        .capabilities("caps", vec![UseCase::Lpp], clock(0))
+        .unwrap();
+    let control = Control::failsafes(Power::production(watts));
+    let message = Message::new("cmd", "operator", control);
+    device
+        .receive("inverter", &message, "unused", clock(0))
+        .unwrap();
+    device
+}
+
+/// The one command of the adapter's write.
+fn written(adapter: &mut PowerAdapter<'_>) -> Cmd {
+    let frame = adapter.poll_transmit().unwrap();
+    assert!(adapter.poll_transmit().is_none());
+    frame.payload.unwrap().cmd.unwrap().remove(0)
+}
+#[test]
+fn a_failsafe_changes_one_value_whether_or_not_the_peer_takes_partial_writes() {
+    for partial in [true, false] {
+        let operations = if partial {
+            Operations::read_write()
+        } else {
+            Operations::read_write_full()
+        };
+        let (descriptions, values) = failsafe_lists();
+        let (guard, client, server) = failsafe_session(descriptions, values.clone(), operations);
+        let mut local = failsafe_device(1500);
+        let mut adapter =
+            PowerAdapter::new(&mut local, guard, client.clone(), server.clone()).unwrap();
+        let counter = adapter.dispatch("cmd", clock(1)).unwrap();
+        let cmd = written(&mut adapter);
+        let Some(CmdData::DeviceConfigurationKeyValueListData(list)) = cmd.data else {
+            panic!("expected a failsafe write")
+        };
+        let entries = list.device_configuration_key_value_data.unwrap();
+        // Nonnegative, unlike the active production limit.
+        let changed = entries.last().unwrap();
+        assert_eq!(changed.key_id, values[1].key_id);
+        assert_eq!(
+            changed.value.as_ref().unwrap().scaled_number,
+            Some(model::ScaledNumber::whole(1500))
+        );
+        assert_eq!(cmd.filter.is_some(), partial);
+        if partial {
+            assert_eq!(entries.len(), 1);
+        } else {
+            assert_eq!(entries[..1], values[..1], "a full write keeps the rest");
+        }
+        let answer = result(counter, &server, &client, Some(ErrorNumber::None));
+        adapter.handle_datagram(&answer, clock(2)).unwrap().unwrap();
+        drop(adapter);
+        let failsafes = local.snapshot(clock(2)).unwrap().failsafes;
+        assert_eq!(failsafes, Some(Power::production(1500)));
+    }
+}
+#[test]
+fn an_unusable_failsafe_key_consumes_nothing() {
+    for case in 0..7 {
+        let (mut descriptions, mut values) = failsafe_lists();
+        match case {
+            0 => drop(descriptions.pop()),
+            1 => descriptions.push(descriptions[1].clone()),
+            2 => descriptions[1].unit = Some(model::UnitOfMeasurement::A),
+            3 => descriptions[0].key_id = descriptions[1].key_id,
+            4 => values[1].is_value_changeable = Some(false),
+            5 => drop(values.pop()),
+            _ => {
+                descriptions[1].value_type = Some(model::DeviceConfigurationKeyValueType::Duration)
+            }
+        }
+        let (guard, client, server) =
+            failsafe_session(descriptions, values, Operations::read_write());
+        let mut local = failsafe_device(1500);
+        let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
+        assert!(
+            matches!(
+                adapter.dispatch("cmd", clock(1)),
+                Err(AdapterError::Failsafe)
+            ),
+            "case {case}"
+        );
+        assert!(adapter.poll_transmit().is_none());
+        drop(adapter);
+        assert!(local
+            .control_for_dispatch("cmd", clock(1))
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn replies_for_the_other_kind_of_control_consume_nothing() {
+    let (guard, client, server) = fixture(desc());
+    let mut local = failsafe_device(1500);
+    let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
+    assert!(matches!(
+        adapter.dispatch("cmd", clock(1)),
+        Err(AdapterError::Snapshot)
+    ));
+    assert!(adapter.poll_transmit().is_none());
+    drop(adapter);
+    let (descriptions, values) = failsafe_lists();
+    let (guard, client, server) = failsafe_session(descriptions, values, Operations::read_write());
+    let mut local = device(true, 1500);
+    let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
+    assert!(matches!(
+        adapter.dispatch("cmd", clock(1)),
+        Err(AdapterError::Snapshot)
+    ));
+}
+
+#[test]
+fn a_limit_for_a_peer_without_partial_writes_repeats_the_other_limits() {
+    let feature = LocalFeature::new(2, FeatureType::LoadControl, Role::Server)
+        .with_function(
+            Function::LoadControlLimitDescriptionListData,
+            Operations::read(),
+        )
+        .with_function(
+            Function::LoadControlLimitListData,
+            Operations::read_write_full(),
+        );
+    let other = model::LoadControlLimitData {
+        limit_id: Some(LoadControlLimitId(5)),
+        is_limit_active: Some(true),
+        value: Some(model::ScaledNumber::whole(16)),
+        ..Default::default()
+    };
+    let current = CmdData::LoadControlLimitListData(model::LoadControlLimitListData {
+        load_control_limit_data: Some(vec![other.clone(), current_entry()]),
+    });
+    let (guard, client, server) = session(feature, desc(), Some(current), |_| {});
+    let mut local = device(true, 1500);
+    let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
+    adapter.dispatch("cmd", clock(10)).unwrap();
+    let cmd = written(&mut adapter);
+    assert!(cmd.filter.is_none());
+    let Some(CmdData::LoadControlLimitListData(list)) = cmd.data else {
+        panic!("expected a limit write")
+    };
+    let entries = list.load_control_limit_data.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0], other);
+    assert_eq!(entries[1].limit_id, Some(LoadControlLimitId(91)));
+    assert_eq!(entries[1].value, Some(model::ScaledNumber::whole(-1500)));
+    let end = entries[1].time_period.as_ref().unwrap().end_time.as_ref();
+    assert_eq!(end.unwrap().as_duration(), Some(Duration::from_secs(20)));
+}
+
+fn device(active: bool, watts: i64) -> LocalDevice {
+    let mut device =
+        LocalDevice::new(ControlPath::ControlBox, "inverter", "controller").subsequent();
+    device
+        .capabilities("caps", vec![UseCase::Lpp], clock(0))
         .unwrap();
     let control = Control {
         limits: Some(Power {
@@ -176,7 +383,7 @@ fn result_requires_transmission_exact_headers_and_explicit_code_before_engine_co
     let (guard, client, server) = fixture(desc());
     let mut device = device(true, 1500);
     let mut adapter =
-        LimitAdapter::new(&mut device, guard, client.clone(), server.clone()).unwrap();
+        PowerAdapter::new(&mut device, guard, client.clone(), server.clone()).unwrap();
     let counter = adapter.dispatch("cmd", clock(2)).unwrap();
     let valid = result(counter, &server, &client, Some(ErrorNumber::None));
     assert!(adapter.handle_datagram(&valid, clock(2)).unwrap().is_none());
@@ -254,7 +461,7 @@ fn uncertain_handoff_destroys_queued_or_transmitted_write_and_blocks_redispatch(
     for drain in [false, true] {
         let (guard, client, server) = fixture(desc());
         let mut device = device(true, 1500);
-        let mut adapter = LimitAdapter::new(&mut device, guard, client, server).unwrap();
+        let mut adapter = PowerAdapter::new(&mut device, guard, client, server).unwrap();
         adapter.dispatch("cmd", clock(0)).unwrap();
         if drain {
             assert!(adapter.poll_transmit().is_some());
@@ -295,7 +502,7 @@ fn ambiguous_or_wrong_unit_descriptions_preserve_first_dispatch_and_emit_nothing
         }
         let (guard, client, server) = fixture(desc);
         let mut local = device(true, 10);
-        let mut adapter = LimitAdapter::new(&mut local, guard, client, server).unwrap();
+        let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
         assert!(matches!(
             adapter.dispatch("cmd", clock(1)),
             Err(AdapterError::Limit(_))
@@ -313,7 +520,7 @@ fn ambiguous_or_wrong_unit_descriptions_preserve_first_dispatch_and_emit_nothing
 fn inactive_timed_write_and_state_share_deadline_across_restart() {
     let (guard, client, server) = fixture(desc());
     let mut local = device(false, i64::MAX);
-    let mut adapter = LimitAdapter::new(&mut local, guard, client.clone(), server.clone()).unwrap();
+    let mut adapter = PowerAdapter::new(&mut local, guard, client.clone(), server.clone()).unwrap();
     let counter = adapter.dispatch("cmd", clock(7)).unwrap();
     let frame = adapter.poll_transmit().unwrap();
     let frame = model::from_json_str(&model::to_json(&frame).unwrap()).unwrap();
@@ -339,7 +546,8 @@ fn inactive_timed_write_and_state_share_deadline_across_restart() {
         .unwrap();
     drop(adapter);
     let bytes = local.checkpoint(clock(8)).unwrap();
-    let mut resumed = LocalDevice::new(ControlPath::ControlBox, "inverter", "controller", true, 8)
+    let mut resumed = LocalDevice::new(ControlPath::ControlBox, "inverter", "controller")
+        .subsequent()
         .restore(&bytes, Clock::new(1010, 0))
         .unwrap();
     for (utc, expected) in [(1010, Some(20)), (1030, None)] {
@@ -360,7 +568,7 @@ fn queued_expired_activations_and_releases_never_emit_writes() {
     for active in [true, false] {
         let (guard, client, server) = fixture(desc());
         let mut local = device(active, 1500);
-        let mut adapter = LimitAdapter::new(&mut local, guard, client, server).unwrap();
+        let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
         assert!(matches!(
             adapter.dispatch("cmd", clock(30)),
             Err(AdapterError::Expired)
@@ -373,7 +581,7 @@ fn queued_expired_activations_and_releases_never_emit_writes() {
 fn extreme_spine_clock_preserves_dispatch_authorization() {
     let (guard, client, server) = fixture(desc());
     let mut local = device(true, 1500);
-    let mut adapter = LimitAdapter::new(&mut local, guard, client, server).unwrap();
+    let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
     assert!(matches!(
         adapter.dispatch("cmd", Clock::new(1_000, u64::MAX)),
         Err(AdapterError::Local(EngineError::Clock))
@@ -392,7 +600,7 @@ fn peer_errors_keep_the_original_code_and_preserve_observed_state() {
         let (guard, client, server) = fixture(desc());
         let mut local = device(true, 1500);
         let mut adapter =
-            LimitAdapter::new(&mut local, guard, client.clone(), server.clone()).unwrap();
+            PowerAdapter::new(&mut local, guard, client.clone(), server.clone()).unwrap();
         let counter = adapter.dispatch("cmd", clock(0)).unwrap();
         adapter.poll_transmit().unwrap();
         let completion = adapter
@@ -413,7 +621,7 @@ fn both_complete_lists_and_a_single_explicitly_writable_row_are_required() {
     let (guard, client, server) = fixture_with_current(desc(), None);
     let mut local = device(true, 10);
     assert!(matches!(
-        LimitAdapter::new(&mut local, guard, client, server),
+        PowerAdapter::new(&mut local, guard, client, server),
         Err(AdapterError::Snapshot)
     ));
     for entries in [
@@ -429,7 +637,7 @@ fn both_complete_lists_and_a_single_explicitly_writable_row_are_required() {
         }],
     ] {
         let (guard, client, server) = fixture_with_current(desc(), Some(entries));
-        let mut adapter = LimitAdapter::new(&mut local, guard, client, server).unwrap();
+        let mut adapter = PowerAdapter::new(&mut local, guard, client, server).unwrap();
         assert!(matches!(
             adapter.dispatch("cmd", clock(1)),
             Err(AdapterError::Limit(_))
@@ -453,7 +661,7 @@ fn an_initial_current_list_fragment_cannot_authorize_a_write() {
         });
     let mut local = device(true, 10);
     assert!(matches!(
-        LimitAdapter::new(&mut local, guard, client, server),
+        PowerAdapter::new(&mut local, guard, client, server),
         Err(AdapterError::Snapshot)
     ));
     assert!(local
@@ -468,7 +676,7 @@ fn discovery_replies_from_another_feature_cannot_authorize_a_write() {
     server.feature = Some(model::AddressFeature(9));
     let mut local = device(true, 10);
     assert!(matches!(
-        LimitAdapter::new(&mut local, guard, client, server),
+        PowerAdapter::new(&mut local, guard, client, server),
         Err(AdapterError::Snapshot)
     ));
     assert!(local

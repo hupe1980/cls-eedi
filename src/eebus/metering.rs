@@ -9,7 +9,7 @@ use ::eebus::model::{
     MeasurementValueState, MeasurementValueType, ScopeType as Scope, UnitOfMeasurement as Unit,
 };
 
-use crate::wire::{Measurement, Meter, Phases, ScaledNumber};
+use crate::wire::{Measurement, Meter, MeterSource, Phases, ScaledNumber};
 
 /// Maximum rows in each measurement, parameter or value list accepted by the adapter.
 pub const MAX_METER_LIST_ROWS: usize = 1024;
@@ -271,16 +271,12 @@ pub fn meter_snapshot(
     {
         return Err(MeterError::Metadata(orphan.get()));
     }
-    let mut meter = Meter {
-        id: id.to_owned(),
-        id_type: id_type.map(str::to_owned),
-        source: match profile {
-            MeterProfile::Mgcp => "gcp",
-            MeterProfile::Mpc => "controllable",
-        }
-        .into(),
-        ..Default::default()
+    let source = match profile {
+        MeterProfile::Mgcp => MeterSource::Gcp,
+        MeterProfile::Mpc => MeterSource::Controllable,
     };
+    let mut meter = Meter::new(id, source);
+    meter.id_type = id_type.map(str::to_owned);
     let mut seen = BTreeSet::new();
     for sample in samples {
         let mid = sample

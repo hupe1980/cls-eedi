@@ -2,7 +2,7 @@
 use cls_eedi::{
     engine::{Clock, ControlPath, LocalDevice},
     metering::controllable_total_power,
-    wire::{Measurement, Message, Meter, MeterPower, ScaledNumber},
+    wire::{Measurement, Message, Meter, MeterPower, MeterSource, ScaledNumber},
 };
 use std::{error::Error, io::Write};
 
@@ -27,16 +27,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("inverter", (!missing).then_some(inverter)),
     ];
     let total = controllable_total_power(&members, &samples)?;
-    let aggregate = Meter {
-        id: "site-controllable".into(),
-        source: "controllable".into(),
-        power: total.map(|value| MeterPower {
-            total: Some(Measurement { value }),
-            ..Default::default()
-        }),
+    let mut aggregate = Meter::new("site-controllable", MeterSource::Controllable);
+    aggregate.power = total.map(|value| MeterPower {
+        total: Some(Measurement { value }),
         ..Default::default()
-    };
-    let mut device = LocalDevice::new(ControlPath::ControlBox, "site", "collector", false, 8);
+    });
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "site", "collector");
     device.observe_meters(vec![aggregate])?;
     let state = device.snapshot(Clock::new(1_800_000_000, 0))?;
     let envelope = Message::new("fleet-snapshot", "collector", state);

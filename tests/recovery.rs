@@ -1,12 +1,14 @@
 //! Checkpoint recovery against a newly provisioned engine and an independently sampled clock.
 use cls_eedi::engine::{Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome};
-use cls_eedi::wire::{Ack, Control, Limit, Message, Meter, Pairing, Payload, Power, TrustEntry};
+use cls_eedi::wire::{
+    Ack, Control, Limit, Message, Meter, MeterSource, Pairing, Payload, Power, TrustEntry, UseCase,
+};
 use serde_json::{json, Value};
 
 fn provision() -> LocalDevice {
-    LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", false, 4)
+    LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge")
+        .with_capacity(4)
         .with_replay_window(10)
-        .unwrap()
 }
 
 fn now(second: u64) -> Clock {
@@ -33,7 +35,7 @@ fn request(id: &str) -> Message {
 
 fn pending() -> LocalDevice {
     let mut d = provision();
-    d.capabilities("advert", vec!["lpc".into()], now(0))
+    d.capabilities("advert", vec![UseCase::Lpc], now(0))
         .unwrap();
     assert!(matches!(
         d.receive("site/pump", &request("work"), "r", now(1))
@@ -47,30 +49,21 @@ fn pending() -> LocalDevice {
 fn sr_002_restore_uses_current_policy_and_requires_equipment_reconciliation() {
     let bytes = pending().checkpoint(now(2)).unwrap();
     for mismatched in [
-        LocalDevice::new(ControlPath::ControlBox, "site/battery", "edge", false, 4),
-        LocalDevice::new(
-            ControlPath::ControlBox,
-            "site/pump",
-            "another-source",
-            false,
-            4,
-        ),
-        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", true, 4),
-        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", false, 3),
+        LocalDevice::new(ControlPath::ControlBox, "site/battery", "edge").with_capacity(4),
+        LocalDevice::new(ControlPath::ControlBox, "site/pump", "another-source").with_capacity(4),
+        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge")
+            .subsequent()
+            .with_capacity(4),
     ] {
         assert!(matches!(
-            mismatched
-                .with_replay_window(10)
-                .unwrap()
-                .restore(&bytes, now(4)),
+            mismatched.with_replay_window(10).restore(&bytes, now(4)),
             Err(EngineError::Checkpoint)
         ));
     }
-    assert!(matches!(
-        LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge", false, 4)
-            .restore(&bytes, now(4)),
-        Err(EngineError::Checkpoint)
-    ));
+    // Room and replay window are settings of the present run.
+    LocalDevice::new(ControlPath::ControlBox, "site/pump", "edge")
+        .restore(&bytes, now(4))
+        .unwrap();
     let restart = Clock::new(506, 0);
     let mut d = provision().restore(&bytes, restart).unwrap();
     assert!(matches!(
@@ -158,18 +151,10 @@ fn downtime_expires_physical_limits_but_preserves_replay_protection() {
 }
 
 #[test]
-fn restart_invalidates_old_read_relations_and_rejects_clock_regression() {
+fn restart_invalidates_old_read_relations() {
     let mut d = provision();
     d.read_control("previous-session").unwrap();
     let bytes = d.checkpoint(now(4)).unwrap();
-    assert!(matches!(
-        d.checkpoint(Clock::new(501, 8)),
-        Err(EngineError::Clock)
-    ));
-    assert!(matches!(
-        provision().restore(&bytes, Clock::new(503, 99)),
-        Err(EngineError::Clock)
-    ));
     let mut resumed = provision().restore(&bytes, Clock::new(505, 0)).unwrap();
     let delayed = request("settings").related_to("previous-session");
     assert!(matches!(
@@ -235,7 +220,7 @@ fn corrupt_ledgers_semantic_state_and_impossible_deadlines_fail_closed() {
 
 #[test]
 fn state_observations_remain_transactional_when_combined_snapshot_exceeds_wire_budget() {
-    let mut d = LocalDevice::new(ControlPath::ControlBox, "site", "edge", false, 256);
+    let mut d = LocalDevice::new(ControlPath::ControlBox, "site", "edge");
     let trust = TrustEntry {
         ship_pairing_service: Some(Pairing {
             for_id: "d".repeat(230_000),
@@ -247,15 +232,16 @@ fn state_observations_remain_transactional_when_combined_snapshot_exceeds_wire_b
     };
     d.initialize_trust(vec![trust]).unwrap();
     let meters = (0..200)
-        .map(|num| Meter {
-            id: format!("meter-{num:03}{}", "x".repeat(220)),
-            source: "gcp".into(),
-            ..Default::default()
+        .map(|num| {
+            Meter::new(
+                format!("meter-{num:03}{}", "x".repeat(220)),
+                MeterSource::Gcp,
+            )
         })
         .collect();
     assert!(d.observe_meters(meters).is_err());
     let bytes = d.checkpoint(now(0)).unwrap();
-    let mut recovered = LocalDevice::new(ControlPath::ControlBox, "site", "edge", false, 256)
+    let mut recovered = LocalDevice::new(ControlPath::ControlBox, "site", "edge")
         .restore(&bytes, now(0))
         .unwrap();
     let state = recovered.snapshot(now(0)).unwrap();

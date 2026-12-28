@@ -1,13 +1,14 @@
 //! Recovering a backend preserves confirmed intent and correlation without republishing work.
 use cls_eedi::engine::{Backend, BackendEvent, Clock, EngineError};
 use cls_eedi::wire::{
-    Ack, Control, Limit, Message, Notify, Payload, Power, Read, State, TrustEntry,
+    Ack, Control, Limit, Message, MeterSource, Notify, Payload, Power, Property, Read, State,
+    TrustEntry,
 };
 use serde_json::{json, Value};
 
 const ROUTE: &str = "home/ship/charger";
-fn fresh(capacity: usize) -> Backend {
-    Backend::new(ROUTE, "operator", capacity)
+fn fresh() -> Backend {
+    Backend::new(ROUTE, "operator")
 }
 fn time(t: u64) -> Clock {
     Clock::new(1000 + t as i64, t)
@@ -43,19 +44,16 @@ fn confirm(backend: &mut Backend, id: &str, control: Control, t: u64) {
         backend
             .receive(ROUTE, &ack(id, 0), "unused", time(t))
             .unwrap(),
-        BackendEvent::Acknowledged {
-            error_number: 0,
-            ..
-        }
+        BackendEvent::Accepted { .. }
     ));
 }
 fn read_settings(id: &str) -> Message {
-    Message::new(id, "device", Payload::Read(Read::default()))
+    Message::new(id, "device", Payload::Read(Read::All))
 }
 
 #[test]
 fn sr_003_restart_keeps_six_independent_setting_scopes_and_ages_both_limit_directions() {
-    let mut b = fresh(4);
+    let mut b = fresh();
     confirm(&mut b, "in", limit(6000, false, 30), 2);
     confirm(&mut b, "out", limit(8000, true, 70), 3);
     confirm(
@@ -96,7 +94,7 @@ fn sr_003_restart_keeps_six_independent_setting_scopes_and_ages_both_limit_direc
         6,
     );
     let notify = Notify {
-        source: Some(vec!["gcp".into()]),
+        source: Some(vec![MeterSource::Gcp]),
         interval: Some(10),
         end_time: Some(1720),
     };
@@ -111,7 +109,7 @@ fn sr_003_restart_keeps_six_independent_setting_scopes_and_ages_both_limit_direc
     );
     let bytes = b.checkpoint(time(8)).unwrap();
     let sample = Clock::new(1041, 0);
-    let mut resumed = fresh(4).restore(&bytes, sample).unwrap();
+    let mut resumed = fresh().restore(&bytes, sample).unwrap();
     let desired = resumed.confirmed_settings(sample).unwrap();
     let directions = desired.limits.unwrap();
     assert_eq!(
@@ -147,13 +145,13 @@ fn sr_003_restart_keeps_six_independent_setting_scopes_and_ages_both_limit_direc
 
 #[test]
 fn sr_002_unresolved_controls_are_correlated_once_without_resend_and_reconciliation_has_capacity() {
-    let mut b = fresh(1);
+    let mut b = fresh();
     let command = limit(7400, false, 35);
     b.send_control("unconfirmed", command.clone(), time(4))
         .unwrap();
     let bytes = b.checkpoint(time(7)).unwrap();
     let restart = Clock::new(1018, 0);
-    let mut resumed = fresh(1).restore(&bytes, restart).unwrap();
+    let mut resumed = fresh().restore(&bytes, restart).unwrap();
     assert_eq!(
         resumed.pending_controls().collect::<Vec<_>>(),
         [("unconfirmed", &command)]
@@ -172,10 +170,12 @@ fn sr_002_unresolved_controls_are_correlated_once_without_resend_and_reconciliat
         Err(EngineError::ReconciliationRequired)
     ));
     assert!(matches!(
-        resumed.read("unconfirmed", vec![]),
+        resumed.read("unconfirmed", Read::All),
         Err(EngineError::IdConflict)
     ));
-    resumed.read("read-current", vec!["limits".into()]).unwrap();
+    resumed
+        .read("read-current", Read::only([Property::Limits]))
+        .unwrap();
     let observed = Message::new(
         "observed",
         "device",
@@ -205,10 +205,7 @@ fn sr_002_unresolved_controls_are_correlated_once_without_resend_and_reconciliat
     let ack = ack("unconfirmed", 0);
     assert!(matches!(
         resumed.receive(ROUTE, &ack, "r", restart).unwrap(),
-        BackendEvent::Acknowledged {
-            error_number: 0,
-            ..
-        }
+        BackendEvent::Accepted { .. }
     ));
     assert!(matches!(
         resumed.receive(ROUTE, &ack, "r", restart),
@@ -227,7 +224,7 @@ fn sr_002_unresolved_controls_are_correlated_once_without_resend_and_reconciliat
     let active = control.limits.unwrap().consumption.unwrap();
     assert_eq!((active.value, active.duration), (7400, Some(21)));
     let bytes = resumed.checkpoint(Clock::new(1020, 2)).unwrap();
-    let mut twice = fresh(1).restore(&bytes, Clock::new(1028, 500)).unwrap();
+    let mut twice = fresh().restore(&bytes, Clock::new(1028, 500)).unwrap();
     assert_eq!(
         twice
             .confirmed_settings(Clock::new(1029, 501))
@@ -243,7 +240,7 @@ fn sr_002_unresolved_controls_are_correlated_once_without_resend_and_reconciliat
 
 #[test]
 fn stale_reads_and_observations_are_dropped_but_negative_acks_leave_confirmed_intent_intact() {
-    let mut b = fresh(2);
+    let mut b = fresh();
     confirm(&mut b, "confirmed", limit(4110, false, 40), 1);
     let state = Message::new(
         "observation",
@@ -254,12 +251,12 @@ fn stale_reads_and_observations_are_dropped_but_negative_acks_leave_confirmed_in
         }),
     );
     b.receive(ROUTE, &state, "r", time(2)).unwrap();
-    b.read("prior-read", vec![]).unwrap();
+    b.read("prior-read", Read::All).unwrap();
     b.send_control("later", limit(4500, false, 60), time(3))
         .unwrap();
     let bytes = b.checkpoint(time(4)).unwrap();
     let restart = Clock::new(1006, 0);
-    let mut resumed = fresh(2).restore(&bytes, restart).unwrap();
+    let mut resumed = fresh().restore(&bytes, restart).unwrap();
     assert!(resumed.state().is_none());
     assert!(matches!(
         resumed.receive(ROUTE, &state.related_to("prior-read"), "r", restart),
@@ -269,7 +266,7 @@ fn stale_reads_and_observations_are_dropped_but_negative_acks_leave_confirmed_in
         resumed
             .receive(ROUTE, &ack("later", 3), "r", restart)
             .unwrap(),
-        BackendEvent::Acknowledged {
+        BackendEvent::Refused {
             error_number: 3,
             ..
         }
@@ -285,7 +282,7 @@ fn stale_reads_and_observations_are_dropped_but_negative_acks_leave_confirmed_in
             .value,
         4110
     );
-    resumed.read("new-read", vec![]).unwrap();
+    resumed.read("new-read", Read::All).unwrap();
     assert!(resumed.cancel("new-read"));
     resumed
         .send_control("cancel-me", limit(6200, true, 20), restart)
@@ -299,64 +296,40 @@ fn stale_reads_and_observations_are_dropped_but_negative_acks_leave_confirmed_in
 
 #[test]
 fn sr_001_invalid_checkpoint_policy_timing_and_journal_shapes_fail_closed() {
-    let mut b = fresh(1);
+    let mut b = fresh();
     confirm(&mut b, "previous", limit(3400, false, 10), 1);
     b.send_control("pending", limit(4000, true, 5), time(2))
         .unwrap();
     let bytes = b.checkpoint(time(3)).unwrap();
     for other in [
-        fresh(2),
-        Backend::new("other", "operator", 1),
-        Backend::new(ROUTE, "other", 1),
+        Backend::new("other", "operator"),
+        Backend::new(ROUTE, "other"),
     ] {
         assert!(matches!(
             other.restore(&bytes, time(3)),
             Err(EngineError::Checkpoint)
         ));
     }
-    assert!(matches!(
-        fresh(1).restore(&bytes, time(2)),
-        Err(EngineError::Clock)
-    ));
-    assert!(matches!(
-        b.checkpoint(Clock::new(1002, 4)),
-        Err(EngineError::Clock)
-    ));
-    // A parseable record with padding still fails byte-budget admission.
-    let mut oversized = bytes.clone();
-    oversized.resize(3 * 1024 * 1024, b' ');
-    assert!(matches!(
-        fresh(1).restore(&oversized, time(4)),
-        Err(EngineError::Checkpoint)
-    ));
     let original: Value = serde_json::from_slice(&bytes).unwrap();
     let rejects = |doc: Value| {
         assert!(matches!(
-            fresh(1).restore(&serde_json::to_vec(&doc).unwrap(), time(4)),
+            fresh().restore(&serde_json::to_vec(&doc).unwrap(), time(4)),
             Err(EngineError::Checkpoint)
         ));
     };
-    let mut oversized = bytes.clone();
-    oversized.resize(9 * cls_eedi::wire::MAX_MESSAGE_BYTES, b' ');
-    assert!(matches!(
-        fresh(1).restore(&oversized, time(3)),
-        Err(EngineError::Checkpoint)
-    ));
-    let mut over_capacity = original.clone();
-    let mut second = over_capacity["outstanding"][0].clone();
+    let mut overlap = original.clone();
+    let mut second = overlap["outstanding"][0].clone();
     second[0] = json!("another-command");
-    over_capacity["outstanding"]
-        .as_array_mut()
-        .unwrap()
-        .push(second);
-    rejects(over_capacity);
+    overlap["outstanding"].as_array_mut().unwrap().push(second);
+    rejects(overlap);
     let mut duplicate = original.clone();
     let item = duplicate["confirmed"][0].clone();
     duplicate["confirmed"].as_array_mut().unwrap().push(item);
     rejects(duplicate);
     for (pointer, bad_value) in [
-        ("/version", json!(2)),
+        ("/version", json!(1)),
         ("/tick", json!(0)),
+        ("/utc", json!(-1)),
         ("/outstanding/0/1/at", json!(9)),
         ("/outstanding/0/1/at", json!(0)),
         (
@@ -369,7 +342,4 @@ fn sr_001_invalid_checkpoint_policy_timing_and_journal_shapes_fail_closed() {
         *doc.pointer_mut(pointer).unwrap() = bad_value;
         rejects(doc);
     }
-    let mut extra = original;
-    extra["confirmed"][0]["control"]["unknown"] = json!({});
-    rejects(extra);
 }

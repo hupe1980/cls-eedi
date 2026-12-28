@@ -7,13 +7,10 @@ use cls_eedi::{
     },
     wire::{Control, Limit, Power},
 };
-use std::{
-    error::Error,
-    net::Ipv4Addr,
-    time::{Duration, Instant},
-};
+use std::{error::Error, net::Ipv4Addr, time::Duration};
 
-fn main() -> Result<(), Box<dyn Error>> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
     let port: u16 = std::env::args()
         .nth(1)
         .ok_or("missing test broker port")?
@@ -31,45 +28,37 @@ fn main() -> Result<(), Box<dyn Error>> {
         port,
     )?;
     let mut session = Session::new(broker, Role::Backend, routes, "interop")?;
-    let mut backend = Backend::new(&device, "interop", 1);
+    let mut backend = Backend::new(&device, "interop");
     let clock = Clock::new(1_800_000_000, 0);
     let request = backend.send_control(
         "simulated-limit",
-        Control {
-            limits: Some(Power {
-                consumption: Some(Limit {
-                    value: 4200,
-                    duration: Some(60),
-                    active: true,
-                }),
-                production: None,
-            }),
-            ..Control::default()
-        },
+        Control::limits(Power::consumption(Limit::active(4200).lasting(60))),
         clock,
     )?;
-    let start = Instant::now();
-    loop {
-        let timeout = Duration::from_secs(10)
-            .checked_sub(start.elapsed())
-            .ok_or("vSMGW acknowledgement timed out")?;
-        match session.poll(timeout)? {
-            Some(SessionEvent::Ready) => session.publish(&Target::Local, &request)?,
-            Some(SessionEvent::Message {
-                target: Target::Local,
-                message,
-            }) => {
-                let event = backend.receive(&device, &message, "unused", clock)?;
-                if !matches!(event, BackendEvent::Acknowledged { request_id, error_number: 0 } if request_id == request.id)
-                {
-                    return Err("unexpected vSMGW acknowledgement".into());
+    let exchange = async {
+        loop {
+            match session.next().await? {
+                SessionEvent::Ready => session.publish(&Target::Local, &request)?,
+                SessionEvent::Message {
+                    target: Target::Local,
+                    message,
+                } => match backend.receive(&device, &message, "unused", clock)? {
+                    BackendEvent::Accepted { request_id } if request_id == request.id => {
+                        return Ok::<_, Box<dyn Error>>(())
+                    }
+                    event => return Err(format!("unexpected vSMGW answer: {event:?}").into()),
+                },
+                event @ (SessionEvent::Invalid { .. } | SessionEvent::Undelivered { .. }) => {
+                    return Err(format!("{event:?}").into())
                 }
-                session.disconnect(Duration::from_secs(2))?;
-                println!("Rust backend received a successful correlated LPC acknowledgement.");
-                return Ok(());
+                _ => {}
             }
-            Some(SessionEvent::Invalid { error, .. }) => return Err(error.into()),
-            _ => {}
         }
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(10), exchange)
+        .await
+        .map_err(|_| "vSMGW acknowledgement timed out")??;
+    session.disconnect(Duration::from_secs(2)).await?;
+    println!("Rust backend received a successful correlated LPC acknowledgement.");
+    Ok(())
 }

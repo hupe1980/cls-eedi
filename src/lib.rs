@@ -2,7 +2,7 @@
 //!
 //! Decode envelopes with [`wire::Message`], apply protocol transitions in
 //! [`engine`] and bind provisioned topic routes with [`transport`]. Enable
-//! `mqtt` for broker I/O and `eebus` for equipment limits and meter snapshots.
+//! `mqtt` for broker I/O and `eebus` for equipment limits, failsafe values and meter snapshots.
 //! Use [`metering`] to sum signed active power across provisioned devices.
 //! Enable `eebus-pairing` to confirm commissioning from an authenticated SHIP session.
 //!

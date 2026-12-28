@@ -8,7 +8,7 @@ This standalone test runs the CLS.EEDI backend and local-device roles against an
 | CLS → simulated SMGW → simulated active external market participant | Separate ephemeral test authorities issue each leg's client and server chains. Both legs verify the chain and provisioned leaf pin. The gateway checks the HAN SNI before opening the WAN connection. |
 | WAN endpoint → loopback broker ← backend MQTT client | EMQX processes subscriptions, QoS 1 messages and the retained last will. The application-level read ID must match the returned state. |
 
-The WAN bridge delays its first MQTT forward by 75 milliseconds while the application polls in 10-millisecond intervals. The one-session proxy makes a restarted connection observable. A successful exchange proves the original CONNECT survives multiple caller deadlines.
+The WAN bridge delays its first forward by 75 milliseconds, and the proxy accepts one session, so a restarted connection would fail the test.
 
 A separate test attempts a non-provisioned SNI and verifies that the gateway refuses the route before making any WAN connection.
 
@@ -45,4 +45,4 @@ The shared CI fixture runs this exchange with `scripts/check-mqtt.sh --with-smgw
 )
 ```
 
-The interoperability baseline uses `smgw-cls` 0.10 and EMQX 5.8.6. The CLS.EEDI client uses the `ring` crypto provider. The gateway simulator’s test transport uses TLS 1.2, Brainpool P256r1 and ECDHE-ECDSA-AES128-GCM-SHA256. It admits a single authorized session on loopback. The MQTT bridges terminate inside the test process. The test demonstrates software transport integration and correlated application state. Gateway administration, field PKI, equipment operation and vendor firmware need independent evidence. [Simulator transport](https://docs.rs/smgw-cls/0.10/smgw_cls/transport/)
+The test uses `smgw-cls` 0.11, EMQX 5.8.6 and the `ring` provider. The simulator speaks TLS 1.2 with Brainpool P256r1 and ECDHE-ECDSA-AES128-GCM-SHA256. It does not cover gateway administration, the field PKI or real gateways. [Simulator transport](https://docs.rs/smgw-cls/0.11/smgw_cls/transport/)

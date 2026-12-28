@@ -28,7 +28,7 @@ fn readings<'a>(rows: &mut Vec<Row<'a>>, timestamp: i64, meter: &'a Meter) {
             rows.push(Row {
                 timestamp,
                 meter_id: &meter.id,
-                source: &meter.source,
+                source: meter.source.as_str(),
                 property,
                 value: sample.value.to_string(),
                 unit,

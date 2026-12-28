@@ -1,7 +1,10 @@
 +++
 title = "Equipment and commissioning"
-description = "Connect EEBUS appliances, deliver consumption and production limits, and inspect SHIP trust state."
+description = "Control EEBUS heat pumps, wallboxes and inverters from Rust: write LPC and LPP limits and failsafe values, and confirm SHIP pairings."
 weight = 4
+
+[extra]
+seo_title = "EEBUS LPC and LPP power limits in Rust"
 +++
 
 ## Connect the local device to EEBUS equipment
@@ -10,28 +13,35 @@ SHIP provides the authenticated connection to the appliance. SPINE carries the E
 
 Enable the `eebus` Cargo feature on `cls-eedi`. Enable `mqtt` separately when this process also serves CLS.EEDI over a broker. The adapter operates on a provisioned SPINE session. The host application owns authenticated SHIP transport, feature discovery, binding, heartbeat delivery and persistence.
 
-1. Establish the client-to-server binding and drain existing events. Issue full reads of the target LoadControl feature’s description and current-limit lists. Correlate each reply’s endpoints and initiating counter before feeding it to the guard engine. Leave both complete reply events queued for `LimitAdapter::new`. The adapter requires a unique, explicitly writable active-power obligation in watts for the requested direction.
-2. When the local device accepts an incoming request for dispatch, persist its checkpoint. Dispatch with a fresh clock sample so discovery time is deducted from a timed limit.
-3. Transmit the generated SPINE datagram on that session. Feed responses through the adapter. Equipment refusal produces a negative CLS.EEDI result. After definitive completion, persist the checkpoint before publishing any acknowledgement.
-4. If the connection fails before the equipment result, discard the uncertain session, keep the original operation pending and reconcile with equipment. A missing response cannot establish whether the device applied the write.
+`PowerAdapter` writes one limit or failsafe value and records the equipment's answer:
 
-Run the peer exercise from a checkout.
+1. Establish the binding, and process and drain earlier session events.
+2. Read two lists in full from the server feature and leave both reply events in the engine. For a limit these are the `LoadControl` descriptions and values. For a failsafe value they are the `DeviceConfiguration` descriptions and values.
+3. Store a checkpoint. Then build the adapter with `PowerAdapter::new` and call `dispatch(request_id, clock)` with a fresh clock sample. The remaining duration goes to the equipment.
+4. Send what `poll_transmit()` returns at once. The equipment counts the duration from receipt.
+5. Pass the session's answers to `handle_datagram`. A `Completion` holds the equipment's result and the CLS.EEDI acknowledgement. Take the engine back with `into_engine()`, store a checkpoint and publish the acknowledgement.
+
+If the connection fails or `deadline()` passes before the answer, drop the adapter. The operation stays pending, because a missing answer does not say whether the device applied the write. [Settle it](../recovery/) before you send another.
+
+The adapter needs one writable target in watts for the direction. If it finds none or several, it returns an error and the dispatch stays available. Equipment that takes no partial writes gets its full list back with one entry changed.
+
+### Signs
+
+KEO sends every value as a nonnegative number of watts. EEBUS LPP 1.0.0 §2.8.1 counts production negative, so a 1,500 W production limit is −1,500 W in the write. The production failsafe stays positive. The adapter does this for you. [EEBUS specifications](https://www.eebus.org/specifications/)
+
+### Failsafe values
+
+Equipment falls back to its failsafe value when the EEBUS heartbeat stops. It accepts a new value only after a heartbeat and a limit write in the same session (EEBUS implementation guide §2.11). Otherwise it refuses, and the backend gets error 3. Write a limit first. CLS.EEDI cannot set the failsafe duration, and the adapter leaves it unchanged.
+
+Run the exchange against software peers:
 
 ```sh
 cargo test --locked --manifest-path interop/eebus/Cargo.toml --test limitation
 ```
 
-`LimitAdapter::new` takes ownership of the SPINE engine with those two reply events queued and borrows the route's `LocalDevice`. The adapter works the same in a control box and in a gateway; the [control path](../evidence/) is a property of the `LocalDevice`. Supply the fully qualified client and server feature addresses. Call `dispatch(request_id, clock)`, then `poll_transmit()`. Pass the matching session's response to `handle_datagram`; a returned `Completion` contains the equipment result and any CLS.EEDI acknowledgement. Use `into_engine()` after completion to resume ordinary SPINE traffic and release the local-device borrow for checkpointing. Poll the adapter's `deadline()` in the host event loop. Dropping a pending adapter discards the SPINE retry queue and releases the local engine for reconciliation.
-
-The harness exchanges real SPINE messages with in-memory equipment actors. Deployment evidence for physical power, authenticated hardware and site timing still comes from the actual installation.
-
-Send the write promptly after dispatch. The adapter deducts time already elapsed on the local clock. The equipment starts the transmitted relative duration on receipt, so subsequent transport delay can shift its physical expiry.
-
-KEO represents a production ceiling as a nonnegative watt magnitude. EEBUS LPP 1.0.0 §2.8.1 uses the passive sign convention, so a 1,500 W production ceiling is −1,500 W in the SPINE write. The EEBUS software inverter accepts this signed write when its heartbeat is fresh and rejects it without one. The integration suite checks both results and the original expiry deadline. [EEBUS specifications](https://www.eebus.org/specifications/)
-
 ## Check commissioning status
 
-A valid local-device trust readback can contain the original SHIP pairing secret. Use the summary mode when checking installation progress. It requests only the local trust property and emits a timestamp and three counts. For a saved capture, use `cls-eedi trust-summary`.
+A trust readback can contain the SHIP pairing secret. The summary mode prints only a timestamp and three counts. For a saved capture, use `cls-eedi trust-summary`.
 
 ```sh
 cargo run --quiet --locked --features mqtt,aws-lc-rs --example mqtt_read -- \
@@ -44,20 +54,26 @@ cargo run --quiet --locked --features mqtt,aws-lc-rs --example mqtt_read -- \
 | `pairingPending` | The device retains the original pairing information and has yet to report the peer SKI. |
 | `pairingEstablished` | The pairing-service entry includes the peer SKI after establishment. |
 
-A report with `trust: null` means the state omitted trust. Three zero counts mean the device returned an empty list. Counts describe entries and can include multiple entries for a peer. Use the state timestamp to identify the observation time. The summary mode accepts a local-device route and cannot be combined with `--ship` or `--field`. [KEO 1.2.0 trust readback](https://github.com/KEO-cls-eedi/specification/blob/1.2.0/doc/clseedi.md#trust-statetrust)
+With `trust: null` the state had no trust field. Three zeros mean an empty list. Counts are entries, and one peer can have several. The summary works for the local device only and cannot be combined with `--ship` or `--field`. [KEO 1.2.0 trust readback](https://github.com/KEO-cls-eedi/specification/blob/1.2.0/doc/clseedi.md#trust-statetrust)
 
-### Confirm a replacement in an adapter
+## Replace the trust list
 
-Stage the full trust list before changing equipment. For certificate entries, verify and install each certificate in the equipment trust store, then supply one `InstalledCertificate` with the submitted DER hex and observed SKI per distinct certificate to `Outcome::Trusted`. For a list containing only direct SKIs and pairing-service entries, use `Outcome::Accepted` after equipment acceptance. A rejected replacement preserves the previous inventory.
+A request replaces the whole list. A rejected one keeps the old list.
 
-Capture `LocalDevice::trust_revision()` when starting pairing after equipment acceptance. Enable `eebus-pairing` with `aws-lc-rs` or `ring` to use the EEBUS runtime. After the SHIP handshake and access-methods exchange, call `eebus::confirm_pairing(&mut device, revision, &connection)`. It matches the peer’s advertised SHIP ID and TLS leaf fingerprint to the accepted entry and records the SKI from that same connection. A signed discovery announcement alone is insufficient. A peer that supplies no SHIP ID leaves the entry pending.
+- **With certificates:** install each one in the equipment's trust store, then complete with `Outcome::Trusted` and one `InstalledCertificate` per certificate, with the submitted DER hex and the observed SKI.
+- **Only SKIs and pairing entries:** complete with `Outcome::Accepted` when the equipment accepted them.
 
-A first confirmation returns `true`. Checkpoint the updated device before publishing trust readback. An identical callback returns `false`. A pending replacement requires reconciliation, and a superseded revision cannot change the active list. Applications with their own SHIP stack can pass their verified peer identity to `LocalDevice::pairing_established`.
+Call `initialize_trust` once to fill a new local inventory from verified equipment state.
 
-Reproduce the commissioning exchange on loopback. The test provisions ephemeral identities, discovers the signed pairing request, and reads back the established SKI through CLS.EEDI.
+## Confirm a SHIP pairing
+
+1. Enable `eebus-pairing` with `aws-lc-rs` or `ring`.
+2. Keep `LocalDevice::trust_revision()` when you start pairing.
+3. After the SHIP handshake and access-methods exchange, call `eebus::confirm_pairing(&mut device, revision, &connection)`. It compares the peer's SHIP ID and TLS certificate fingerprint with the accepted entry and records the SKI of that connection.
+4. On `true`, store a checkpoint before you publish the trust readback. `false` means it was confirmed before.
+
+A signed discovery announcement alone is not enough, and a peer without a SHIP ID stays pending. A superseded revision changes nothing. With your own SHIP stack, pass the verified identity to `LocalDevice::pairing_established`.
 
 ```sh
 cargo test --locked --manifest-path interop/eebus/Cargo.toml --test pairing
 ```
-
-Use `initialize_trust` once to seed a new local inventory from verified equipment state.

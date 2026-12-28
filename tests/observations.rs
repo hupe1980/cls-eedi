@@ -1,5 +1,5 @@
 use cls_eedi::engine::{Backend, BackendEvent, Clock, EngineError};
-use cls_eedi::wire::{Message, Meter, Payload, State};
+use cls_eedi::wire::{Message, Meter, MeterSource, Payload, Property, Read, State, UseCase};
 
 fn state(at: i64, meters: &[(&str, &str)]) -> State {
     State {
@@ -7,10 +7,9 @@ fn state(at: i64, meters: &[(&str, &str)]) -> State {
         measurements: Some(
             meters
                 .iter()
-                .map(|(id, scope)| Meter {
-                    id: (*id).into(),
-                    source: (*scope).into(),
-                    ..Default::default()
+                .map(|(id, scope)| {
+                    let known = MeterSource::ALL.iter().find(|s| s.as_str() == *scope);
+                    Meter::new(*id, *known.unwrap())
                 })
                 .collect(),
         ),
@@ -41,30 +40,36 @@ fn meters(backend: &Backend) -> Vec<(&str, &str)> {
 
 #[test]
 fn disjoint_observations_survive_reordering_in_the_same_publication() {
-    let mut backend = Backend::new("site", "backend", 4);
+    let mut backend = Backend::new("site", "backend");
     deliver(&mut backend, state(20, &[("a", "gcp")]), None).unwrap();
     let mut older = state(10, &[("a", "controllable"), ("b", "gcp")]);
-    older.supported_eebus_use_cases = Some(vec!["lpc".into()]);
+    older.supported_eebus_use_cases = Some(vec![UseCase::Lpc]);
     deliver(&mut backend, older, None).unwrap();
     let cached = backend.state().unwrap();
     assert_eq!(cached.timestamp, 20);
     assert_eq!(
-        backend.property_observed_at("supportedEebusUseCases"),
+        backend.property_observed_at(Property::SupportedEebusUseCases),
         Some(10)
     );
-    assert_eq!(backend.property_observed_at("measurements"), Some(20));
+    assert_eq!(
+        backend.property_observed_at(Property::Measurements),
+        Some(20)
+    );
     assert_eq!(backend.meter_observed_at("a"), Some(20));
     assert_eq!(backend.meter_observed_at("b"), Some(10));
-    assert_eq!(cached.supported_eebus_use_cases.as_ref().unwrap(), &["lpc"]);
+    assert_eq!(
+        cached.supported_eebus_use_cases.as_ref().unwrap(),
+        &[UseCase::Lpc]
+    );
     assert_eq!(meters(&backend), [("a", "gcp"), ("b", "gcp")]);
 }
 
 #[test]
 fn complete_inventory_prevents_old_sources_from_reappearing() {
-    let mut backend = Backend::new("site", "backend", 2);
+    let mut backend = Backend::new("site", "backend");
     deliver(&mut backend, state(5, &[("retired", "gcp")]), None).unwrap();
     backend
-        .read("inventory", vec!["measurements".into()])
+        .read("inventory", Read::only([Property::Measurements]))
         .unwrap();
     deliver(
         &mut backend,
@@ -93,14 +98,17 @@ fn complete_inventory_prevents_old_sources_from_reappearing() {
 
 #[test]
 fn telemetry_does_not_cancel_a_selective_read_of_another_property() {
-    let mut backend = Backend::new("site", "backend", 2);
+    let mut backend = Backend::new("site", "backend");
     backend
-        .read("capabilities", vec!["supportedEebusUseCases".into()])
+        .read(
+            "capabilities",
+            Read::only([Property::SupportedEebusUseCases]),
+        )
         .unwrap();
     deliver(&mut backend, state(80, &[("a", "gcp")]), None).unwrap();
     let response = State {
         timestamp: 75,
-        supported_eebus_use_cases: Some(vec!["lpc".into()]),
+        supported_eebus_use_cases: Some(vec![UseCase::Lpc]),
         ..Default::default()
     };
     assert!(matches!(
@@ -113,14 +121,15 @@ fn telemetry_does_not_cancel_a_selective_read_of_another_property() {
 
 #[test]
 fn failed_admission_preserves_values_and_freshness_for_the_retry() {
-    let mut backend = Backend::new("site", "backend", 1);
+    let mut backend = Backend::new("site", "backend");
     deliver(&mut backend, state(1, &[("a", "gcp")]), None).unwrap();
+    let mut too_many = state(3, &[("a", "controllable")]);
+    let meters_read = too_many.measurements.as_mut().unwrap();
+    meters_read.extend((0..255).map(|i| Meter::new(i.to_string(), MeterSource::Gcp)));
+    meters_read.remove(0);
+    meters_read.push(Meter::new("last", MeterSource::Gcp));
     assert!(matches!(
-        deliver(
-            &mut backend,
-            state(3, &[("a", "controllable"), ("b", "gcp")]),
-            None
-        ),
+        deliver(&mut backend, too_many, None),
         Err(EngineError::Capacity)
     ));
     assert_eq!(meters(&backend), [("a", "gcp")]);

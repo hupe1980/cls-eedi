@@ -16,7 +16,9 @@ pub(super) fn enforce_collection_budget(payload: &Payload, max: usize) -> Result
             )?;
             (s.trust.as_ref(), s.notify.as_ref())
         }
-        Payload::Read(r) => return require(r.parameters.len() <= max, "read parameter limit"),
+        Payload::Read(super::Read::Only(names)) => {
+            return require(names.len() <= max, "read parameter limit")
+        }
         _ => return Ok(()),
     };
     require(
@@ -62,7 +64,6 @@ pub(super) fn validate_payload(payload: &Payload, related: bool) -> Result<(), W
                                 .is_none_or(|s| s.chars().count() <= 64),
                         "measurement id",
                     )?;
-                    require(known_source(&meter.source), "measurement source")?;
                     if let Some(v) = &meter.voltage {
                         require(
                             v.a_n.is_some() || v.b_n.is_some() || v.c_n.is_some(),
@@ -110,9 +111,6 @@ fn protocol(test: bool, rule: &'static str) -> Result<(), WireError> {
     }
 }
 
-pub(super) fn known_source(s: &str) -> bool {
-    matches!(s, "gcp" | "controllable")
-}
 fn validate_power(
     limits: Option<&Power<Limit>>,
     failsafes: Option<&Power<i64>>,

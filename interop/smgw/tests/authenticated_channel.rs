@@ -8,6 +8,7 @@ use cls_eedi::{
         mqtt::{Broker, Session, SessionEvent},
         Role, Routes, Target,
     },
+    wire::Read,
 };
 use smgw_cls::transport::{SmgwProxy, TlsEndpoint};
 use std::{
@@ -15,7 +16,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::copy_bidirectional,
@@ -96,8 +97,8 @@ async fn backend_reads_device_through_authenticated_cls_channel() -> Result<()> 
         copy_bidirectional(&mut secure, &mut broker).await
     });
     let cut = relay.abort_handle();
-    let exercise = tokio::task::spawn_blocking(move || exchange(local_port, broker_port, cut));
-    if let Err(error) = timeout(BUDGET, exercise).await?? {
+    let exercise = timeout(BUDGET, exchange(local_port, broker_port, cut)).await;
+    if let Err(error) = exercise.unwrap_or_else(|elapsed| Err(elapsed.into())) {
         if device_ingress.is_finished() {
             eprintln!("local bridge: {:?}", device_ingress.await?);
         }
@@ -117,7 +118,7 @@ async fn backend_reads_device_through_authenticated_cls_channel() -> Result<()> 
     Ok(())
 }
 
-fn exchange(local_port: u16, broker_port: u16, cut: tokio::task::AbortHandle) -> Result<()> {
+async fn exchange(local_port: u16, broker_port: u16, cut: tokio::task::AbortHandle) -> Result<()> {
     let run = Uuid::new_v4();
     let routes = Routes::new(format!("smgw/{run}/down"), format!("smgw/{run}/up"))?;
     let session = |role, tag, port| -> Result<Session> {
@@ -126,101 +127,73 @@ fn exchange(local_port: u16, broker_port: u16, cut: tokio::task::AbortHandle) ->
     };
     let mut backend_link = session(Role::Backend, "backend", broker_port)?;
     let mut device_link = session(Role::LocalDevice, "device", local_port)?;
-    let mut backend = Backend::new("local", "backend", 8);
-    let mut device = LocalDevice::new(ControlPath::ControlBox, "local", "device", false, 8);
+    let mut backend = Backend::new("local", "backend");
+    let mut device = LocalDevice::new(ControlPath::ControlBox, "local", "device");
     let now = Clock::new(1000, 0);
-    let deadline = Instant::now() + SETUP;
-    let mut sent = false;
+    let read = backend.read("read-1", Read::All)?;
+    let mut ready = 0;
     let mut online = false;
     let mut readback = false;
-    let mut device_ready = false;
-    let mut backend_ready = false;
     while !online || !readback {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "MQTT presence/read/state exchange",
-            )
-            .into());
+        tokio::select! {
+            event = device_link.next() => match event? {
+                SessionEvent::Ready => ready += 1,
+                SessionEvent::Message { target: Target::Local, message } => {
+                    assert_eq!(message.id, "read-1");
+                    let DeviceEvent::Reply(state) =
+                        device.receive("local", &message, "state-1", now)?
+                    else {
+                        panic!("expected a state reply")
+                    };
+                    device_link.publish(&Target::Local, &state)?;
+                    continue;
+                }
+                event => panic!("{event:?}"),
+            },
+            event = backend_link.next() => match event? {
+                SessionEvent::Ready => ready += 1,
+                SessionEvent::Message { target: Target::Presence, message } => {
+                    let BackendEvent::Presence(status) =
+                        backend.receive("local", &message, "unused", now)?
+                    else {
+                        panic!("expected presence")
+                    };
+                    online = status.connected && status.timestamp.is_some();
+                    continue;
+                }
+                SessionEvent::Message { target: Target::Local, message } => {
+                    assert_eq!(message.relation.as_deref(), Some("read-1"));
+                    assert!(matches!(
+                        backend.receive("local", &message, "unused", now)?,
+                        BackendEvent::StateUpdated
+                    ));
+                    assert_eq!(backend.state().unwrap().timestamp, now.unix_seconds);
+                    readback = true;
+                    continue;
+                }
+                event => panic!("{event:?}"),
+            },
         }
-        match device_link
-            .poll(Duration::from_millis(10))
-            .map_err(|e| io::Error::other(format!("local MQTT: {e:?}")))?
-        {
-            Some(SessionEvent::Ready) => device_ready = true,
-            Some(SessionEvent::Message {
-                target: Target::Local,
-                message,
-            }) => {
-                assert_eq!(message.id, "read-1");
-                let DeviceEvent::Reply(state) =
-                    device.receive("local", &message, "state-1", now)?
-                else {
-                    panic!("expected a state reply")
-                };
-                device_link.publish(&Target::Local, &state)?;
-            }
-            _ => {}
-        }
-        match backend_link
-            .poll(Duration::from_millis(10))
-            .map_err(|e| io::Error::other(format!("backend MQTT: {e:?}")))?
-        {
-            Some(SessionEvent::Ready) => backend_ready = true,
-            Some(SessionEvent::Message {
-                target: Target::Presence,
-                message,
-            }) => {
-                let BackendEvent::Presence(status) =
-                    backend.receive("local", &message, "unused", now)?
-                else {
-                    panic!("expected presence")
-                };
-                online = status.connected && status.timestamp.is_some();
-            }
-            Some(SessionEvent::Message {
-                target: Target::Local,
-                message,
-            }) => {
-                assert_eq!(message.relation.as_deref(), Some("read-1"));
-                assert!(matches!(
-                    backend.receive("local", &message, "unused", now)?,
-                    BackendEvent::StateUpdated
-                ));
-                assert_eq!(backend.state().unwrap().timestamp, now.unix_seconds);
-                readback = true;
-            }
-            _ => {}
-        }
-        if backend_ready && device_ready && !sent {
-            backend_link.publish(&Target::Local, &backend.read("read-1", vec![])?)?;
-            sent = true;
+        if ready == 2 {
+            backend_link.publish(&Target::Local, &read)?;
         }
     }
     // Keep both MQTT clients alive and sever only the simulated gateway session.
     cut.abort();
     loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "broker last will after channel loss",
-            )
-            .into());
-        }
-        if let Some(SessionEvent::Message {
+        if let SessionEvent::Message {
             target: Target::Presence,
             message,
-        }) = backend_link.poll(Duration::from_millis(10))?
+        } = backend_link.next().await?
         {
             if let BackendEvent::Presence(status) =
                 backend.receive("local", &message, "unused", now)?
             {
                 if !status.connected {
                     assert_eq!(status.timestamp, None);
-                    break;
+                    return Ok(());
                 }
             }
         }
     }
-    Ok(())
 }

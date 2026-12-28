@@ -2,7 +2,7 @@
 
 use cls_eedi::{
     eebus::{meter_snapshot, MeterError, MeterProfile},
-    wire::{Meter, ScaledNumber},
+    wire::{Meter, MeterSource, ScaledNumber},
 };
 use eebus::{
     model::{
@@ -103,7 +103,12 @@ fn all_thirteen_paths_use_scope_unit_and_phase_instead_of_row_position() {
         data.values().reverse();
         let meter = data.map(profile).unwrap();
         assert_eq!(meter.id_type.as_deref(), Some("vendor"));
-        assert_eq!(meter.source, if grid { "gcp" } else { "controllable" });
+        let source = if grid {
+            MeterSource::Gcp
+        } else {
+            MeterSource::Controllable
+        };
+        assert_eq!(meter.source, source);
         let p = meter.power.unwrap();
         assert_eq!(p.total.unwrap().value.to_string(), "1");
         if grid {

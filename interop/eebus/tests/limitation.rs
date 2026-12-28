@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use cls_eedi::eebus::{Completion, LimitAdapter};
+use cls_eedi::eebus::{Completion, PowerAdapter};
 use cls_eedi::engine::{Backend, BackendEvent, Clock, ControlPath, DeviceEvent, LocalDevice};
-use cls_eedi::wire::{Control, Limit, Message, Power};
+use cls_eedi::wire::{Control, Limit, Message, Power, Property, Read, UseCase};
 use eebus::model::{
     self, CmdClassifier, Datagram, DeviceType, EntityType, FeatureAddress, FeatureType, Function,
     Role,
@@ -20,10 +20,11 @@ struct Equipment {
     actor: limitation::ControllableSystemActor,
     client: FeatureAddress,
     server: FeatureAddress,
+    configuration: FeatureAddress,
 }
 
 impl Equipment {
-    fn bound(direction: Direction, failsafe_watts: f64) -> (Self, Engine) {
+    fn bound(direction: Direction, failsafe_watts: i64) -> (Self, Engine) {
         let (name, device_type, entity_type) = match direction {
             Direction::Consumption => (
                 "pump",
@@ -49,16 +50,17 @@ impl Equipment {
             device_diagnosis_client: device.address_of(&[1], 4),
         };
         let server = features.load_control.clone();
+        let configuration = features.device_configuration.clone();
         let mut device = Engine::new(device);
-        let actor = limitation::ControllableSystemActor::builder(
-            limitation::ControllableSystem::new(
-                limitation::CsConfig::new(failsafe_watts, Duration::from_secs(7200)),
-                Duration::ZERO,
-            ),
-            direction,
-            features,
+        let system = limitation::ControllableSystem::new(
+            limitation::CsConfig::new(failsafe_watts, Duration::from_secs(7200)),
+            Duration::ZERO,
         )
-        .install(&mut device, Duration::ZERO);
+        .unwrap();
+        let actor = limitation::ControllableSystemActor::builder(features)
+            .serving(direction, system)
+            .install(&mut device, Duration::ZERO)
+            .unwrap();
         let mut guard =
             SpineDevice::new("i:33200", "controller", DeviceType::ElectricitySupplySystem).unwrap();
         guard
@@ -72,15 +74,31 @@ impl Equipment {
             .unwrap();
         let client = guard.address_of(&[1], 1);
         let mut guard = Engine::new(guard);
-        guard.request_binding(&client, &server, Duration::ZERO);
+        for feature in [&server, &configuration] {
+            guard.request_binding(&client, feature, Duration::ZERO);
+        }
         let mut pair = Self {
             device,
             actor,
             client,
             server,
+            configuration,
         };
         pair.exchange(&mut guard, Duration::ZERO);
         (pair, guard)
+    }
+
+    fn system(&mut self) -> &mut limitation::ControllableSystem {
+        let direction = self.actor.directions().next().unwrap();
+        self.actor.system_mut(direction).unwrap()
+    }
+
+    fn heartbeat(&mut self) {
+        self.system().on_heartbeat(Duration::ZERO);
+    }
+
+    fn effective_limit(&mut self) -> limitation::EffectiveLimit {
+        self.system().effective_limit()
     }
 
     fn exchange(&mut self, guard: &mut Engine, now: Duration) -> Vec<SpineEvent> {
@@ -110,10 +128,17 @@ impl Equipment {
     }
 
     fn read_limits(&mut self, guard: &mut Engine) {
-        for function in [
-            Function::LoadControlLimitDescriptionListData,
-            Function::LoadControlLimitListData,
-        ] {
+        self.read(
+            guard,
+            [
+                Function::LoadControlLimitDescriptionListData,
+                Function::LoadControlLimitListData,
+            ],
+        );
+    }
+
+    fn read(&mut self, guard: &mut Engine, functions: [Function; 2]) {
+        for function in functions {
             let counter = guard.read(&self.server, &self.client, function, Duration::ZERO);
             let request = guard.poll_transmit().unwrap();
             self.device
@@ -136,7 +161,7 @@ impl Equipment {
         now: Clock,
     ) -> (Completion, Engine, Datagram) {
         let mut adapter =
-            LimitAdapter::new(device, guard, self.client.clone(), self.server.clone()).unwrap();
+            PowerAdapter::new(device, guard, self.client.clone(), self.server.clone()).unwrap();
         let counter = adapter.dispatch(request_id, now).unwrap();
         assert!(adapter.dispatch(request_id, now).is_err());
         let packet = adapter
@@ -197,7 +222,7 @@ fn readback(
     now: Clock,
 ) -> Option<Power<Limit>> {
     let id = format!("read-{}", now.elapsed_seconds);
-    let read = backend.read(&id, vec!["limits".into()]).unwrap();
+    let read = backend.read(&id, Read::only([Property::Limits])).unwrap();
     let read = Message::decode(&read.encode().unwrap()).unwrap();
     let DeviceEvent::Reply(reply) = device
         .receive(route, &read, &format!("state-{}", now.elapsed_seconds), now)
@@ -260,25 +285,28 @@ fn assert_ack(
         .expect("standalone control acknowledgement");
     let ack = Message::decode(&answer.encode().unwrap()).unwrap();
     assert_eq!(ack.relation.as_deref(), Some(id));
-    assert!(matches!(backend.receive(route,&ack,"unused",now).unwrap(),
-        BackendEvent::Acknowledged{request_id,error_number} if request_id==id && error_number==expected));
+    let event = backend.receive(route, &ack, "unused", now).unwrap();
+    assert!(
+        matches!(&event,        BackendEvent::Accepted{request_id} if expected==0 && request_id==id)
+            || matches!(event, BackendEvent::Refused{request_id,error_number} if request_id==id && error_number==expected)
+    );
 }
 
 fn exchange_limit(direction: Direction, heartbeat: bool) {
     let (route, capability, watts, failsafe) = match direction {
-        Direction::Consumption => ("pump", "lpc", 5300, 4100.),
-        Direction::Production => ("inverter", "lpp", 1500, 0.),
+        Direction::Consumption => ("pump", UseCase::Lpc, 5300, 4100),
+        Direction::Production => ("inverter", UseCase::Lpp, 1500, 0),
     };
     let (mut equipment, mut guard) = Equipment::bound(direction, failsafe);
     equipment.read_limits(&mut guard);
     if heartbeat {
-        equipment.actor.system_mut().on_heartbeat(Duration::ZERO);
+        equipment.heartbeat();
     }
     let now = Clock::new(10_000, 0);
-    let mut backend = Backend::new(route, "backend", 8);
-    let mut device = LocalDevice::new(ControlPath::ControlBox, route, "controller", true, 8);
+    let mut backend = Backend::new(route, "backend");
+    let mut device = LocalDevice::new(ControlPath::ControlBox, route, "controller").subsequent();
     device
-        .capabilities("capabilities", vec![capability.into()], now)
+        .capabilities("capabilities", vec![capability], now)
         .unwrap();
     let limit = Limit {
         value: watts,
@@ -311,7 +339,8 @@ fn exchange_limit(direction: Direction, heartbeat: bool) {
         watts
     };
     assert_eq!(row.value, Some(model::ScaledNumber::whole(signed)));
-    let sent = limitation::read_limit_write(data, limitation::LIMIT_ID, direction).unwrap();
+    let sent =
+        limitation::read_limit_write(data, limitation::limit_id(direction), direction).unwrap();
     assert_eq!(sent.watts(), watts as f64);
     assert_eq!(sent.duration, Some(Duration::from_secs(23)));
     let accepted = heartbeat;
@@ -333,7 +362,7 @@ fn exchange_limit(direction: Direction, heartbeat: bool) {
     if !accepted {
         assert!(observed.is_none());
         assert_eq!(
-            equipment.actor.system().effective_limit(),
+            equipment.effective_limit(),
             limitation::EffectiveLimit::failsafe(failsafe)
         );
         return;
@@ -360,11 +389,11 @@ fn exchange_limit(direction: Direction, heartbeat: bool) {
         .unwrap();
         let observed = directed_limit(&power, direction);
         let expected = if seconds < 30 {
-            limitation::EffectiveLimit::active(watts as f64)
+            limitation::EffectiveLimit::active(watts)
         } else {
             limitation::EffectiveLimit::None
         };
-        assert_eq!(equipment.actor.system().effective_limit(), expected);
+        assert_eq!(equipment.effective_limit(), expected);
         assert_eq!(observed.active, seconds < 30);
         assert_eq!(observed.duration, if seconds < 30 { Some(1) } else { None });
         assert_eq!(observed.value, watts);
@@ -390,13 +419,13 @@ fn production_limit_without_heartbeat_is_refused() {
 
 #[test]
 fn production_request_on_consumption_only_peer_queues_no_write() {
-    let (mut peer, mut guard) = Equipment::bound(lpc::DIRECTION, 4100.0);
+    let (mut peer, mut guard) = Equipment::bound(lpc::DIRECTION, 4100);
     peer.read_limits(&mut guard);
-    let mut backend = Backend::new("site", "backend", 8);
-    let mut local = LocalDevice::new(ControlPath::ControlBox, "site", "controller", true, 8);
+    let mut backend = Backend::new("site", "backend");
+    let mut local = LocalDevice::new(ControlPath::ControlBox, "site", "controller").subsequent();
     let now = Clock::new(100, 0);
     local
-        .capabilities("capabilities", vec!["lpp".into()], now)
+        .capabilities("capabilities", vec![UseCase::Lpp], now)
         .unwrap();
     let request_id = authorize(
         &mut backend,
@@ -413,26 +442,26 @@ fn production_request_on_consumption_only_peer_queues_no_write() {
     );
     {
         let mut adapter =
-            LimitAdapter::new(&mut local, guard, peer.client.clone(), peer.server.clone()).unwrap();
+            PowerAdapter::new(&mut local, guard, peer.client.clone(), peer.server.clone()).unwrap();
         assert!(adapter.dispatch(&request_id, now).is_err());
         assert!(adapter.poll_transmit().is_none());
     }
     assert!(local.snapshot(now).unwrap().limits.is_none());
     assert_eq!(
-        peer.actor.system().effective_limit(),
-        limitation::EffectiveLimit::failsafe(4100.0)
+        peer.effective_limit(),
+        limitation::EffectiveLimit::failsafe(4100)
     );
 }
 
 #[test]
 fn open_ended_replacement_withdraws_only_the_selected_deadline() {
-    let (mut peer, mut guard) = Equipment::bound(lpc::DIRECTION, 4100.0);
-    peer.actor.system_mut().on_heartbeat(Duration::ZERO);
-    let limit_id = limitation::LIMIT_ID;
-    let mut backend = Backend::new("pump", "backend", 8);
-    let mut local = LocalDevice::new(ControlPath::ControlBox, "pump", "controller", true, 8);
+    let (mut peer, mut guard) = Equipment::bound(lpc::DIRECTION, 4100);
+    peer.heartbeat();
+    let limit_id = limitation::limit_id(lpc::DIRECTION);
+    let mut backend = Backend::new("pump", "backend");
+    let mut local = LocalDevice::new(ControlPath::ControlBox, "pump", "controller").subsequent();
     local
-        .capabilities("caps", vec!["lpc".into()], Clock::new(1000, 0))
+        .capabilities("caps", vec![UseCase::Lpc], Clock::new(1000, 0))
         .unwrap();
 
     for (id, seconds, watts, duration) in [("timed", 0, 4200, Some(20)), ("open", 10, 3700, None)] {
@@ -494,8 +523,8 @@ fn open_ended_replacement_withdraws_only_the_selected_deadline() {
     peer.actor
         .handle_timeout(&mut peer.device, Duration::from_secs(21));
     assert_eq!(
-        peer.actor.system().effective_limit(),
-        limitation::EffectiveLimit::active(3700.0)
+        peer.effective_limit(),
+        limitation::EffectiveLimit::active(3700)
     );
     let observed = readback(&mut backend, &mut local, "pump", Clock::new(1021, 21)).unwrap();
     assert_eq!(
@@ -511,16 +540,16 @@ fn open_ended_replacement_withdraws_only_the_selected_deadline() {
 #[test]
 fn one_limit_through_each_path_yields_evidence_differing_only_in_the_path() {
     let evidence = |path, heartbeat| {
-        let (mut equipment, mut guard) = Equipment::bound(Direction::Consumption, 4200.0);
+        let (mut equipment, mut guard) = Equipment::bound(Direction::Consumption, 4200);
         equipment.read_limits(&mut guard);
         if heartbeat {
-            equipment.actor.system_mut().on_heartbeat(Duration::ZERO);
+            equipment.heartbeat();
         }
-        let mut backend = Backend::new("pump", "operator", 8);
-        let mut device = LocalDevice::new(path, "pump", "controller", true, 8);
+        let mut backend = Backend::new("pump", "operator");
+        let mut device = LocalDevice::new(path, "pump", "controller").subsequent();
         let now = Clock::new(1000, 0);
         device
-            .capabilities("caps", vec!["lpc".into()], now)
+            .capabilities("caps", vec![UseCase::Lpc], now)
             .unwrap();
         let id = authorize(
             &mut backend,
@@ -544,5 +573,69 @@ fn one_limit_through_each_path_yields_evidence_differing_only_in_the_path() {
         assert_ne!(via_box, via_gateway);
         via_box["path"] = via_gateway["path"].clone();
         assert_eq!(via_box, via_gateway);
+    }
+}
+
+// The implementation guide §2.11 opens other settings only after a heartbeat and a limit.
+#[test]
+fn a_failsafe_value_reaches_the_equipment_once_a_limit_was_written() {
+    for (direction, capability) in [
+        (Direction::Consumption, UseCase::Lpc),
+        (Direction::Production, UseCase::Lpp),
+    ] {
+        for limited in [false, true] {
+            let (mut equipment, mut guard) = Equipment::bound(direction, 4100);
+            equipment.heartbeat();
+            let now = Clock::new(1000, 0);
+            let mut backend = Backend::new("site", "operator");
+            let mut device =
+                LocalDevice::new(ControlPath::ControlBox, "site", "controller").subsequent();
+            device.capabilities("caps", vec![capability], now).unwrap();
+            if limited {
+                equipment.read_limits(&mut guard);
+                let limit = Limit::active(5000).lasting(60);
+                let id = authorize(
+                    &mut backend,
+                    &mut device,
+                    "site",
+                    "limit",
+                    direction,
+                    limit,
+                    now,
+                );
+                let (result, engine, _) = equipment.apply(guard, &mut device, &id, now);
+                assert_ack(&mut backend, "site", result, &id, 0, now);
+                guard = engine;
+            }
+            equipment.server = equipment.configuration.clone();
+            equipment.read(
+                &mut guard,
+                [
+                    Function::DeviceConfigurationKeyValueDescriptionListData,
+                    Function::DeviceConfigurationKeyValueListData,
+                ],
+            );
+            let power = match direction {
+                Direction::Consumption => Power::consumption(2300),
+                Direction::Production => Power::production(2300),
+            };
+            let command = backend
+                .send_control("failsafe", Control::failsafes(power.clone()), now)
+                .unwrap();
+            let DeviceEvent::Apply { request_id } =
+                device.receive("site", &command, "reply", now).unwrap()
+            else {
+                panic!("an equipment decision is required")
+            };
+            let (result, _, _) = equipment.apply(guard, &mut device, &request_id, now);
+            let error_number = if limited { 0 } else { 3 };
+            assert_ack(&mut backend, "site", result, "failsafe", error_number, now);
+            let configured = equipment.system().config();
+            let expected = if limited { 2300.0 } else { 4100.0 };
+            assert_eq!(configured.failsafe_watts(), expected);
+            assert_eq!(configured.failsafe_duration, Duration::from_secs(7200));
+            let reported = device.snapshot(now).unwrap().failsafes;
+            assert_eq!(reported, limited.then_some(power));
+        }
     }
 }

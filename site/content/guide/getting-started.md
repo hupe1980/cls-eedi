@@ -1,12 +1,13 @@
 +++
 title = "Getting started"
-description = "Validate a message and follow a timed power limit from the backend to simulated equipment."
+description = "Install the CLS.EEDI library for Rust, validate a JSON message and follow a timed § 14a power limit from the grid backend to simulated equipment."
 weight = 1
+
+[extra]
+seo_title = "Get started with CLS.EEDI in Rust"
 +++
 
-CLS.EEDI carries JSON messages between an energy-management backend and a local device at the grid connection point. A live deployment uses MQTT and synchronized clocks. The core library can exercise the same exchange in memory. [KEO protocol overview](https://github.com/KEO-cls-eedi/specification/blob/1.2.0/doc/clseedi.md)
-
-A grid backend sends a control to a local device. The local device asks the equipment to apply it and sends an acknowledgement when it knows the outcome. A subsequent state read reports what the device currently observes.
+CLS.EEDI carries JSON messages between a grid backend and a local device at the grid connection point. The backend sends a control. The local device asks the equipment to apply it and acknowledges the outcome. A state read reports what the device observes. A live deployment uses MQTT and synchronized clocks; the examples here run in memory. [KEO protocol overview](https://github.com/KEO-cls-eedi/specification/blob/1.2.0/doc/clseedi.md)
 
 Add the library to a Rust project with `cargo add cls-eedi`. To run the examples below, clone the repository:
 
@@ -17,13 +18,13 @@ cd cls-eedi
 
 ## Validate a message
 
-From a checkout, check the supplied selective-read example. The command reads one JSON envelope from standard input. Its summary reports the message family and protocol version. Invalid input exits with status 1. Incorrect command-line usage exits with status 2.
+The CLI reads one JSON message from standard input. It exits with status 1 for an invalid message and 2 for wrong usage.
 
 ```sh
 cargo run --quiet --bin cls-eedi -- check < examples/read.json
 ```
 
-Expected output is `valid read (CLS.EEDI 1.2.0)`. This validates the envelope without connecting to equipment. Device capabilities, current state and permissions determine whether a live operation can succeed.
+It prints `valid read (CLS.EEDI 1.2.0)`.
 
 ## Build a control
 
@@ -36,12 +37,14 @@ let bytes = Message::new("limit-1", "operator", control).encode()?;
 
 The library flattens `limits.power.active.consumption` to `limits.consumption`. Hand-written JSON must keep the full nesting: decoding rejects a direction at any other level. A standalone control carries one property with one direction.
 
+Give every limit a duration with `lasting`. The device removes it when the time is up, even if the connection is gone or the next command never arrives. The duration counts from the arrival of the command.
+
 ## Follow a power limit
 
 ```sh
 cargo run --example roundtrip
 ```
 
-The example sends a consumption ceiling to a simulated local device, records equipment acceptance, prints the [evidence record](../evidence/) and reads back the remaining duration. In a real integration, authorize the target before passing a control to the device engine. Supply the equipment outcome only when the adapter knows it. Reconcile uncertain writes on restart before dispatching them again.
+The simulated device accepts 4,200 W for 60 seconds, and the example prints the [evidence record](../evidence/). At second 10, a duplicate delivery gets the same acknowledgement and a read reports 50 seconds left.
 
-The simulated device accepts 4,200 W for 60 seconds. At second 10, a duplicate delivery reuses the acknowledgement and readback reports 50 seconds remaining.
+In a real integration, authorize the target before you pass a control to the engine, and report the outcome only when the equipment answered. Next, [connect a broker](../mqtt/) or [EEBUS equipment](../equipment/).

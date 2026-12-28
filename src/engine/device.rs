@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
 
 use super::{evidence::PowerSettings, *};
-use crate::wire::{Meter, Read, TrustEntry};
+use crate::wire::{Meter, Read, TrustEntry, UseCase};
 
 /// Effects produced by the local role.
+#[derive(Debug)]
 pub enum DeviceEvent {
     /// Checkpoint this pending ID and obtain the command exactly once with
     /// [LocalDevice::control_for_dispatch] immediately before the equipment write.
@@ -22,6 +23,7 @@ pub enum DeviceEvent {
 }
 
 /// Definitive or uncertain outcome returned by the equipment adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// All requested changes were accepted. Certificate trust needs [Self::Trusted].
     Accepted,
@@ -39,7 +41,7 @@ pub enum Outcome {
 enum Execution {
     Pending {
         command: Control,
-        // Never restore permission for another equipment write from disk.
+        // Blocks dispatch. Restore always sets it, whatever the file says.
         #[serde(skip)]
         reconcile: bool,
     },
@@ -64,6 +66,7 @@ struct Entry {
     execution: Execution,
 }
 
+/// Whom the device answers to. A checkpoint for another identity is refused.
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Provisioning {
@@ -71,8 +74,6 @@ struct Provisioning {
     route: String,
     source: String,
     subsequent: bool,
-    capacity: usize,
-    window: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,40 +88,58 @@ struct Checkpoint {
     trust_revision: u64,
     deadlines: Deadlines,
     next_notification: Option<u64>,
-    last_tick: u64,
-    last_utc: i64,
+    tick: u64,
+    utc: i64,
 }
+
+/// Pending controls hold disjoint properties, so four slots always suffice for them.
+const MIN_CAPACITY: usize = 4;
 
 /// Device state for one authorized route.
 ///
-/// Completed operations are retained for at least the configured replay window.
-/// Size the window for broker message expiry and the equipment's retry policy.
+/// The device remembers answered controls to repeat their answer without a second
+/// equipment write. It drops the oldest when a new control needs the room or when the
+/// replay window ends. A dropped control that arrives again counts as new.
+/// Controls without an outcome are never dropped.
+///
+/// ```
+/// use cls_eedi::engine::{Clock, ControlPath, DeviceEvent, LocalDevice, Outcome};
+/// use cls_eedi::wire::{Control, Limit, Message, Power, UseCase};
+///
+/// let mut device = LocalDevice::new(ControlPath::ControlBox, "site-1", "box-1");
+/// let now = Clock::new(1_800_000_000, 0);
+/// device.capabilities("caps-1", vec![UseCase::Lpc], now)?;
+///
+/// let control = Control::limits(Power::consumption(Limit::active(4200).lasting(900)));
+/// let message = Message::new("limit-1", "operator", control);
+/// let DeviceEvent::Apply { request_id } = device.receive("site-1", &message, "reply-1", now)?
+/// else { unreachable!() };
+/// let write = device.control_for_dispatch(&request_id, now)?.expect("still valid");
+/// // Write `write` to the equipment, then record its answer.
+/// let ack = device.complete(&request_id, Outcome::Accepted, now)?;
+/// assert!(ack.is_some());
+/// # Ok::<(), cls_eedi::engine::EngineError>(())
+/// ```
 pub struct LocalDevice {
     journal: Checkpoint,
+    timeline: Timeline,
+    capacity: usize,
+    window: u64,
     awaiting_control: Option<String>,
-    origin: u64,
-    offset: u64,
 }
 
 impl LocalDevice {
-    /// Create an engine with a 24-hour replay window and a hard entry/meter capacity.
-    pub fn new(
-        path: ControlPath,
-        route: impl Into<String>,
-        source: impl Into<String>,
-        subsequent: bool,
-        capacity: usize,
-    ) -> Self {
+    /// The first local device behind a gateway. It remembers up to 256 answered controls
+    /// for 24 hours.
+    pub fn new(path: ControlPath, route: impl Into<String>, source: impl Into<String>) -> Self {
         Self {
             journal: Checkpoint {
-                version: 6,
+                version: recovery::VERSION,
                 provisioning: Provisioning {
                     path,
                     route: route.into(),
                     source: source.into(),
-                    subsequent,
-                    capacity,
-                    window: 86_400,
+                    subsequent: false,
                 },
                 ledger: BTreeMap::new(),
                 last_sequence: 0,
@@ -128,41 +147,63 @@ impl LocalDevice {
                 trust_revision: 0,
                 deadlines: Deadlines::default(),
                 next_notification: None,
-                last_tick: 0,
-                last_utc: 0,
+                tick: 0,
+                utc: 0,
             },
+            timeline: Timeline::default(),
+            capacity: 256,
+            window: 86_400,
             awaiting_control: None,
-            origin: 0,
-            offset: 0,
         }
     }
 
-    /// Set the minimum retention for completed IDs. Configure before admitting any operation.
-    pub fn with_replay_window(mut self, seconds: u64) -> Result<Self, EngineError> {
-        if seconds == 0 || !self.journal.ledger.is_empty() {
-            return Err(EngineError::Unexpected);
-        }
-        self.journal.provisioning.window = seconds;
-        Ok(self)
+    /// Mark a device on a `ship/<id>` topic. It refuses the trust property.
+    #[must_use]
+    pub fn subsequent(mut self) -> Self {
+        self.journal.provisioning.subsequent = true;
+        self
+    }
+
+    /// Remember up to `controls` controls, at least four.
+    #[must_use]
+    pub fn with_capacity(mut self, controls: usize) -> Self {
+        self.capacity = controls.max(MIN_CAPACITY);
+        self
+    }
+
+    /// Forget answered controls after `seconds`, at least one. Export evidence sooner.
+    #[must_use]
+    pub fn with_replay_window(mut self, seconds: u64) -> Self {
+        self.window = seconds.max(1);
+        self
     }
 
     fn tick(&mut self, now: Clock) -> Result<u64, EngineError> {
-        let tick = now
-            .elapsed_seconds
-            .checked_sub(self.origin)
-            .and_then(|t| self.offset.checked_add(t))
-            .ok_or(EngineError::Clock)?;
-        if tick < self.journal.last_tick || now.unix_seconds < self.journal.last_utc {
-            return Err(EngineError::Clock);
-        }
-        self.journal.last_tick = tick;
-        self.journal.last_utc = now.unix_seconds;
+        let tick = self.timeline.advance(now)?;
+        let window = self.window;
         self.journal.ledger.retain(|_, e| {
-            !e.finished.is_some_and(|finished| {
-                tick.saturating_sub(finished) >= self.journal.provisioning.window
-            })
+            !e.finished
+                .is_some_and(|finished| tick.saturating_sub(finished) >= window)
         });
         Ok(tick)
+    }
+
+    /// Drop the oldest answered controls until fewer than `capacity` controls remain or
+    /// all of them await an outcome.
+    fn make_room(&mut self) {
+        while self.journal.ledger.len() >= self.capacity {
+            let Some(id) = self
+                .journal
+                .ledger
+                .iter()
+                .filter_map(|(id, e)| Some(((e.finished?, e.received, e.sequence), id)))
+                .min()
+                .map(|(_, id)| id.clone())
+            else {
+                return;
+            };
+            self.journal.ledger.remove(&id);
+        }
     }
 
     /// Inspect operations requiring equipment reconciliation, including after restart.
@@ -176,9 +217,10 @@ impl LocalDevice {
             })
     }
 
-    /// Evidence for every admitted power limit and failsafe setting in the replay window,
+    /// Evidence for every remembered power limit and failsafe setting,
     /// ordered by [`Evidence::sequence`]. Export completed records after a checkpoint and
-    /// before the window drops them. Duplicates add no record.
+    /// before the device drops them. A gap in the numbers shows a dropped record.
+    /// Duplicates add no record.
     pub fn evidence(&self) -> impl Iterator<Item = Evidence> + '_ {
         let mut entries: Vec<_> = self
             .journal
@@ -220,7 +262,8 @@ impl LocalDevice {
     /// Recalculate a queued operation immediately before its **first** equipment write.
     /// A timed activation or deactivation which expired in the queue returns `None`;
     /// complete it as rejected.
-    /// Restored pending operations require independent reconciliation before any reissue.
+    /// A second call fails, also after a restart: check the equipment, then call
+    /// [`complete`](Self::complete) or [`retry`](Self::retry).
     pub fn control_for_dispatch(
         &mut self,
         id: &str,
@@ -250,6 +293,50 @@ impl LocalDevice {
         Ok(Some(command))
     }
 
+    /// Permit one more dispatch of a control whose outcome is unknown.
+    ///
+    /// Call it only after checking that the equipment did not apply the control. The next
+    /// [`control_for_dispatch`](Self::control_for_dispatch) returns the remaining duration,
+    /// or `None` once it ran out. The permission does not survive a restart.
+    ///
+    /// ```
+    /// use cls_eedi::engine::{Clock, ControlPath, LocalDevice};
+    /// # use cls_eedi::wire::{Control, Limit, Message, Power, UseCase};
+    /// # let new = || LocalDevice::new(ControlPath::ControlBox, "site-1", "box-1");
+    /// # let mut before = new();
+    /// # before.capabilities("caps", vec![UseCase::Lpc], Clock::new(1000, 0))?;
+    /// # let limit = Control::limits(Power::consumption(Limit::active(4200).lasting(900)));
+    /// # before.receive("site-1", &Message::new("a", "b", limit), "c", Clock::new(1000, 0))?;
+    /// # let stored = before.checkpoint(Clock::new(1000, 0))?;
+    /// # let applied_by_equipment = |_: &str| false;
+    /// // Two minutes after the checkpoint, in a new process.
+    /// let now = Clock::new(1120, 0);
+    /// let mut device = new().restore(&stored, now)?;
+    /// let ids: Vec<_> = device.pending().map(|(id, _)| id.to_owned()).collect();
+    /// for id in ids {
+    ///     if !applied_by_equipment(&id) {
+    ///         device.retry(&id)?;
+    ///         let control = device.control_for_dispatch(&id, now)?.expect("still valid");
+    ///         let limit = control.limits.unwrap().consumption.unwrap();
+    ///         assert_eq!(limit.duration, Some(780));
+    ///     }
+    /// }
+    /// # Ok::<(), cls_eedi::engine::EngineError>(())
+    /// ```
+    pub fn retry(&mut self, request_id: &str) -> Result<(), EngineError> {
+        let entry = self
+            .journal
+            .ledger
+            .get_mut(request_id)
+            .ok_or(EngineError::Unexpected)?;
+        let Execution::Pending { reconcile, .. } = &mut entry.execution else {
+            return Err(EngineError::Unexpected);
+        };
+        *reconcile = false;
+        entry.dispatched_at = None;
+        Ok(())
+    }
+
     /// Request the backend's accumulated control. Only one read can be outstanding.
     pub fn read_control(&mut self, id: &str) -> Result<Message, EngineError> {
         if self.awaiting_control.is_some() {
@@ -258,7 +345,7 @@ impl LocalDevice {
         let message = checked(Message::new(
             id,
             &self.journal.provisioning.source,
-            Payload::Read(Read { parameters: vec![] }),
+            Read::All,
         ))?;
         self.awaiting_control = Some(id.to_owned());
         Ok(message)
@@ -273,14 +360,10 @@ impl LocalDevice {
     pub fn capabilities(
         &mut self,
         id: &str,
-        values: Vec<String>,
+        values: Vec<UseCase>,
         now: Clock,
     ) -> Result<Message, EngineError> {
         self.tick(now)?;
-        let values = values
-            .into_iter()
-            .filter(|s| matches!(s.as_str(), "lpc" | "lpp" | "mgcp" | "mpc"))
-            .collect::<Vec<_>>();
         let update = State {
             timestamp: now.unix_seconds,
             supported_eebus_use_cases: Some(values.clone()),
@@ -298,17 +381,13 @@ impl LocalDevice {
     /// Replace observations with the adapter's complete source inventory. Omit lost sources
     /// and invalid readings. Readback then reflects the current inventory immediately.
     pub fn observe_meters(&mut self, meters: Vec<Meter>) -> Result<(), EngineError> {
-        if meters.len() > self.journal.provisioning.capacity {
+        if meters.len() > MAX_METERS {
             return Err(EngineError::Capacity);
         }
         let mut ids = std::collections::BTreeSet::new();
         if !meters.iter().all(|m| ids.insert(&m.id)) {
             return Err(EngineError::Unexpected);
         }
-        let meters = meters
-            .into_iter()
-            .filter(|m| matches!(m.source.as_str(), "gcp" | "controllable"))
-            .collect();
         self.update_observations(|s| s.measurements = Some(meters))
     }
 
@@ -347,8 +426,7 @@ impl LocalDevice {
         else {
             return Ok(None);
         };
-        if now.unix_seconds >= end {
-            self.journal.next_notification = None;
+        if now.unix_seconds >= end || sources.is_empty() {
             return Ok(None);
         }
         if !self.journal.next_notification.is_some_and(|t| t <= elapsed) {
@@ -363,24 +441,17 @@ impl LocalDevice {
             .filter(|m| sources.contains(&m.source))
             .cloned()
             .collect();
-        let valid_source = sources
-            .iter()
-            .any(|s| matches!(s.as_str(), "gcp" | "controllable"));
-        let result = if valid_source {
-            Some(checked(Message::new(
-                id,
-                &self.journal.provisioning.source,
-                Payload::State(State {
-                    measurements: Some(meters),
-                    timestamp: now.unix_seconds,
-                    ..State::default()
-                }),
-            ))?)
-        } else {
-            None
-        };
+        let message = checked(Message::new(
+            id,
+            &self.journal.provisioning.source,
+            Payload::State(State {
+                measurements: Some(meters),
+                timestamp: now.unix_seconds,
+                ..State::default()
+            }),
+        ))?;
         self.journal.next_notification = elapsed.checked_add(u64::from(interval));
-        Ok(result)
+        Ok(Some(message))
     }
 
     /// Process a validated publication for this route. Equipment must only act on [DeviceEvent::Apply].
@@ -399,7 +470,7 @@ impl LocalDevice {
             Payload::Control(control) => self.receive_control(message, control, now),
             Payload::Read(read) if message.relation.is_none() => {
                 if self.journal.provisioning.subsequent
-                    && read.parameters.iter().any(|s| s == "trust")
+                    && matches!(read, Read::Only(selected) if selected.contains(&Property::Trust))
                 {
                     return Ok(DeviceEvent::Reply(Box::new(ack(
                         &self.journal.provisioning.source,
@@ -407,7 +478,14 @@ impl LocalDevice {
                         2,
                     )?)));
                 }
-                let state = filter_state(self.snapshot(now)?, &read.parameters);
+                let snapshot = self.snapshot(now)?;
+                let mut state = State {
+                    timestamp: snapshot.timestamp,
+                    ..State::default()
+                };
+                for property in Property::ALL.iter().filter(|p| read.selects(**p)) {
+                    replace(&mut state, &snapshot, *property);
+                }
                 let response = Message::new(
                     reply_id,
                     &self.journal.provisioning.source,
@@ -429,13 +507,13 @@ impl LocalDevice {
     }
 
     fn supports(&self, c: &Control) -> bool {
-        let has = |name| {
+        let has = |use_case| {
             self.journal
                 .state
                 .supported_eebus_use_cases
                 .iter()
                 .flatten()
-                .any(|s| s == name)
+                .any(|s| *s == use_case)
         };
         let consumption = c.limits.as_ref().is_some_and(|p| p.consumption.is_some())
             || c.failsafes
@@ -443,7 +521,7 @@ impl LocalDevice {
                 .is_some_and(|p| p.consumption.is_some());
         let production = c.limits.as_ref().is_some_and(|p| p.production.is_some())
             || c.failsafes.as_ref().is_some_and(|p| p.production.is_some());
-        (!consumption || has("lpc")) && (!production || has("lpp"))
+        (!consumption || has(UseCase::Lpc)) && (!production || has(UseCase::Lpp))
     }
 
     fn receive_control(
@@ -471,7 +549,7 @@ impl LocalDevice {
         if related && message.relation != self.awaiting_control {
             return Err(EngineError::Unexpected);
         }
-        // REQ-60 is independent of equipment and replay-ledger capacity. REQ-27
+        // REQ-60 is independent of equipment and the ledger. REQ-27
         // suppresses an ACK when this is the backend's reply to our own read.
         if control.trust.is_some() && self.journal.provisioning.subsequent {
             if related {
@@ -483,9 +561,6 @@ impl LocalDevice {
                 &message.id,
                 2,
             )?)));
-        }
-        if self.journal.ledger.len() >= self.journal.provisioning.capacity {
-            return Err(EngineError::Capacity);
         }
         if !related {
             // Reserve a representable terminal acknowledgement before exposing an equipment write.
@@ -520,6 +595,7 @@ impl LocalDevice {
             },
         };
         self.journal.last_sequence = last_sequence;
+        self.make_room();
         self.journal.ledger.insert(
             message.id.clone(),
             Entry {
@@ -546,8 +622,9 @@ impl LocalDevice {
         Ok(event)
     }
 
-    /// Record downstream acceptance or failure. Unknown results stay pending. If acceptance
-    /// times out, reconcile equipment before calling this again. Related controls have no ack.
+    /// Record downstream acceptance or failure. Unknown results stay pending. After a
+    /// timeout, check the equipment, then call this again or [`retry`](Self::retry).
+    /// Related controls have no ack.
     pub fn complete(
         &mut self,
         request_id: &str,

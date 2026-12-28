@@ -66,44 +66,83 @@ mod broker {
     use super::*;
     use cls_eedi::transport::mqtt::{Broker, Error, Session, SessionEvent};
     use cls_eedi::wire::{Message, Payload, Read};
+    use rumqttc::{AsyncClient, Event, EventLoop, Incoming, MqttOptions, PublishOptions};
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use uuid::Uuid;
 
-    const STEP: Duration = Duration::from_millis(30);
-    fn until(mut check: impl FnMut() -> bool) {
-        let start = Instant::now();
-        while !check() {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "broker event timed out"
-            );
-        }
-    }
-    fn ready(session: &mut Session) {
-        until(|| {
-            matches!(
-                session.poll(Duration::from_secs(5)).unwrap(),
-                Some(SessionEvent::Ready)
-            )
-        });
-    }
-    fn presence(session: &mut Session, mut progress: impl FnMut()) -> (String, bool, Option<i64>) {
-        let mut result = None;
-        until(|| {
-            progress();
-            if let Some(SessionEvent::Message {
-                target: Target::Presence,
-                message,
-            }) = session.poll(STEP).unwrap()
-            {
-                if let Payload::LocalDeviceStatus(s) = &message.payload {
-                    result = Some((message.id.clone(), s.connected, s.timestamp));
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Wait for an event of `session` while the other sessions stay connected.
+    async fn until<T>(
+        session: &mut Session,
+        others: &mut [&mut Session],
+        mut check: impl FnMut(SessionEvent) -> Option<T>,
+    ) -> T {
+        let wait = async {
+            loop {
+                if let Some(found) = check(session.next().await.unwrap()) {
+                    return found;
                 }
             }
-            result.is_some()
-        });
-        result.unwrap()
+        };
+        let alone = others.is_empty();
+        let idle = futures_util::future::join_all(others.iter_mut().map(|other| async {
+            loop {
+                other.next().await.unwrap();
+            }
+        }));
+        tokio::select! {
+            found = wait => found,
+            _ = idle, if !alone => unreachable!(),
+            () = tokio::time::sleep(LIMIT) => panic!("broker event timed out"),
+        }
+    }
+    async fn ready(session: &mut Session) {
+        until(session, &mut [], |event| {
+            matches!(event, SessionEvent::Ready).then_some(())
+        })
+        .await;
+    }
+    async fn presence(
+        session: &mut Session,
+        others: &mut [&mut Session],
+    ) -> (String, bool, Option<i64>) {
+        until(session, others, |event| match event {
+            SessionEvent::Message {
+                target: Target::Presence,
+                message,
+            } => match &message.payload {
+                Payload::LocalDeviceStatus(s) => {
+                    Some((message.id.clone(), s.connected, s.timestamp))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .await
+    }
+    async fn message(session: &mut Session, others: &mut [&mut Session]) -> (Target, Box<Message>) {
+        until(session, others, |event| match event {
+            SessionEvent::Message { target, message } if target != Target::Presence => {
+                Some((target, message))
+            }
+            _ => None,
+        })
+        .await
+    }
+    /// Drive a raw client, which bypasses the router, to one incoming packet.
+    async fn raw<T>(events: &mut EventLoop, mut check: impl FnMut(Incoming) -> Option<T>) -> T {
+        let wait = async {
+            loop {
+                if let Event::Incoming(packet) = events.poll().await.unwrap() {
+                    if let Some(found) = check(packet) {
+                        return found;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(LIMIT, wait).await.unwrap()
     }
 
     #[test]
@@ -132,9 +171,9 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
     }
 
     /// Provision the disposable CA and broker with scripts/check-mqtt.sh.
-    #[test]
+    #[tokio::test]
     #[ignore = "requires the mutual TLS broker configured by scripts/check-mqtt.sh"]
-    fn independent_mqtt5_mutual_tls() {
+    async fn independent_mqtt5_mutual_tls() {
         let dir = std::path::PathBuf::from(
             std::env::var("CLS_EEDI_TEST_PKI").expect("set CLS_EEDI_TEST_PKI"),
         );
@@ -165,36 +204,28 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
             .unwrap()
         };
         let mut device = make(Role::LocalDevice, "ca.crt", true);
-        ready(&mut device);
+        ready(&mut device).await;
         let mut backend = make(Role::Backend, "ca.crt", true);
-        ready(&mut backend);
-        let (_, connected, timestamp) = presence(&mut backend, || {
-            device.poll(STEP).unwrap();
-        });
+        ready(&mut backend).await;
+        let (_, connected, timestamp) = presence(&mut backend, &mut [&mut device]).await;
         assert!(connected && timestamp.is_some());
-        device.disconnect(Duration::from_secs(5)).unwrap();
-        let (_, connected, timestamp) = presence(&mut backend, || {});
+        device.disconnect(Duration::from_secs(5)).await.unwrap();
+        let (_, connected, timestamp) = presence(&mut backend, &mut []).await;
         assert!(!connected && timestamp.is_none());
-        backend.disconnect(Duration::from_secs(5)).unwrap();
+        backend.disconnect(Duration::from_secs(5)).await.unwrap();
         for (ca, identity) in [("untrusted.crt", true), ("ca.crt", false)] {
             let mut rejected = make(Role::Backend, ca, identity);
-            until(|| match rejected.poll(Duration::from_secs(5)) {
-                Err(Error::Connection(_)) => true,
-                Ok(None) => false,
-                other => panic!("unexpected TLS authentication result: {other:?}"),
-            });
+            let result = tokio::time::timeout(LIMIT, rejected.next()).await.unwrap();
+            assert!(matches!(result, Err(Error::Connection(_))), "{result:?}");
         }
     }
 
     /// Cross identity checks deliberately use a raw client to bypass our local router.
-    #[test]
+    #[tokio::test]
     #[ignore = "requires the identity-bound EMQX configuration in scripts/check-mqtt.sh"]
-    fn independent_mqtt5_certificate_acls() {
-        use cls_eedi::wire::{Control, Meter, Notify, State};
-        use rumqttc::{
-            Client, Event, Incoming, MqttOptions, PubAckReason, PublishOptions, QoS,
-            SubscribeReasonCode, Transport,
-        };
+    async fn independent_mqtt5_certificate_acls() {
+        use cls_eedi::wire::{Control, Meter, MeterSource, Notify, State};
+        use rumqttc::{PubAckReason, QoS, SubscribeReasonCode, Transport};
         let dir = std::path::PathBuf::from(std::env::var("CLS_EEDI_TEST_PKI").unwrap());
         let pem = |file: &str| std::fs::read(dir.join(file)).unwrap();
         let identity = |cn: &str| Some((pem(&format!("{cn}.crt")), pem(&format!("{cn}.key"))));
@@ -207,11 +238,9 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
         };
         let mut device_b = make("device-b", Role::LocalDevice, "B");
         let mut backend = make("backend", Role::Backend, "B");
-        ready(&mut backend);
-        ready(&mut device_b);
-        let (_, online, _) = presence(&mut backend, || {
-            device_b.poll(STEP).unwrap();
-        });
+        ready(&mut backend).await;
+        ready(&mut device_b).await;
+        let (_, online, _) = presence(&mut backend, &mut [&mut device_b]).await;
         assert!(online);
 
         // A supplies B's MQTT client ID and the backend's CONNECT username.
@@ -219,11 +248,11 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
         let mut options = MqttOptions::new("device-b", ("127.0.0.1", port));
         options.set_transport(Transport::tls(pem("ca.crt"), identity("device-a"), None));
         options.set_credentials("backend", "unused");
-        let (client, mut connection) = Client::builder(options).capacity(8).build();
-        assert!(matches!(
-            connection.recv_timeout(Duration::from_secs(5)),
-            Ok(Ok(Event::Incoming(Incoming::ConnAck(_))))
-        ));
+        let (client, mut events) = AsyncClient::builder(options).capacity(8).build();
+        raw(&mut events, |packet| {
+            matches!(packet, Incoming::ConnAck(_)).then_some(())
+        })
+        .await;
         for (filter, expected) in [
             ("grid/up/B/#", SubscribeReasonCode::NotAuthorized),
             ("grid/up/#", SubscribeReasonCode::NotAuthorized),
@@ -233,23 +262,14 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
             ),
         ] {
             client.try_subscribe(filter, QoS::AtLeastOnce).unwrap();
-            until(|| match connection.recv_timeout(STEP) {
-                Ok(Ok(Event::Incoming(Incoming::SubAck(ack)))) => {
-                    assert_eq!(ack.return_codes, [expected]);
-                    true
-                }
-                Ok(Err(error)) => panic!("ACL connection failed: {error}"),
-                _ => false,
-            });
+            let codes = raw(&mut events, |packet| match packet {
+                Incoming::SubAck(ack) => Some(ack.return_codes),
+                _ => None,
+            })
+            .await;
+            assert_eq!(codes, [expected]);
         }
-        let attempted = Message::new(
-            "denied-control",
-            "backend",
-            Payload::Control(Control {
-                notify: Some(Notify::default()),
-                ..Control::default()
-            }),
-        );
+        let attempted = Message::new("denied-control", "backend", Control::notify(Notify::off()));
         client
             .try_publish(
                 "grid/down/B",
@@ -257,81 +277,55 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
                 PublishOptions::at_least_once(),
             )
             .unwrap();
-        until(|| match connection.recv_timeout(STEP) {
-            Ok(Ok(Event::Incoming(Incoming::PubAck(ack)))) => {
-                assert_eq!(ack.reason, PubAckReason::NotAuthorized);
-                true
-            }
-            Ok(Err(error)) => panic!("ACL connection failed: {error}"),
-            _ => false,
-        });
+        let reason = raw(&mut events, |packet| match packet {
+            Incoming::PubAck(ack) => Some(ack.reason),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reason, PubAckReason::NotAuthorized);
 
-        let read = Message::new("allowed-B", "backend", Payload::Read(Read::default()));
+        let read = Message::new("allowed-B", "backend", Payload::Read(Read::All));
         backend.publish(&Target::Local, &read).unwrap();
-        until(|| {
-            backend.poll(STEP).unwrap();
-            if let Some(SessionEvent::Message { message, .. }) = device_b.poll(STEP).unwrap() {
-                assert_eq!(
-                    *message, read,
-                    "B must receive only its authorized backend request"
-                );
-                true
-            } else {
-                false
-            }
-        });
+        // B must receive only its authorized backend request.
+        let (_, received) = message(&mut device_b, &mut [&mut backend]).await;
+        assert_eq!(*received, read);
         let state = Message::new(
             "observation-B",
             "device-b",
             Payload::State(State {
                 timestamp: 1_800_000_000,
-                measurements: Some(vec![Meter {
-                    id: "B-grid".into(),
-                    source: "gcp".into(),
-                    ..Meter::default()
-                }]),
+                measurements: Some(vec![Meter::new("B-grid", MeterSource::Gcp)]),
                 ..State::default()
             }),
         )
         .related_to(&read.id);
         device_b.publish(&Target::Local, &state).unwrap();
-        until(|| {
-            device_b.poll(STEP).unwrap();
-            if let Some(SessionEvent::Message { message, .. }) = backend.poll(STEP).unwrap() {
-                assert_eq!(*message, state);
-                true
-            } else {
-                false
-            }
-        });
+        let (_, received) = message(&mut backend, &mut [&mut device_b]).await;
+        assert_eq!(*received, state);
 
         // A can still receive on its allowed route. The first publication after
         // the denials must be the marker, without B's preceding telemetry.
-        backend.disconnect(Duration::from_secs(2)).unwrap();
+        backend.disconnect(Duration::from_secs(2)).await.unwrap();
         let mut backend_a = make("backend", Role::Backend, "A");
-        ready(&mut backend_a);
-        let marker = Message::new("allowed-A", "backend", Payload::Read(Read::default()));
+        ready(&mut backend_a).await;
+        let marker = Message::new("allowed-A", "backend", Payload::Read(Read::All));
         backend_a.publish(&Target::Local, &marker).unwrap();
-        until(|| {
-            backend_a.poll(STEP).unwrap();
-            match connection.recv_timeout(STEP) {
-                Ok(Ok(Event::Incoming(Incoming::Publish(packet)))) => {
-                    assert_eq!(&packet.topic[..], b"grid/down/A");
-                    assert_eq!(Message::decode(&packet.payload).unwrap(), marker);
-                    true
-                }
-                Ok(Err(error)) => panic!("ACL connection failed: {error}"),
-                _ => false,
-            }
+        let received = raw(&mut events, |packet| match packet {
+            Incoming::Publish(packet) => Some(packet),
+            _ => None,
         });
+        let packet = tokio::select! {
+            packet = received => packet,
+            event = async { loop { backend_a.next().await.unwrap(); } } => event,
+        };
+        assert_eq!(&packet.topic[..], b"grid/down/A");
+        assert_eq!(Message::decode(&packet.payload).unwrap(), marker);
     }
 
     /// Run against a disposable, anonymous MQTT 5 broker bound to loopback.
-    #[test]
+    #[tokio::test]
     #[ignore = "requires a real broker; set CLS_EEDI_BROKER_PORT and pass --ignored"]
-    fn independent_mqtt5_broker() {
-        use rumqttc::PublishOptions;
-        use rumqttc::{Client, Event, Incoming, MqttOptions};
+    async fn independent_mqtt5_broker() {
         let port: u16 = std::env::var("CLS_EEDI_BROKER_PORT")
             .expect("set CLS_EEDI_BROKER_PORT")
             .parse()
@@ -349,70 +343,44 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
         };
         let mut backend = make(Role::Backend, "backend");
         let mut device = make(Role::LocalDevice, "device");
-        ready(&mut device);
-        // Flush the retained online PUBLISH before the backend even subscribes.
-        device.poll(STEP).unwrap();
-        ready(&mut backend);
-        let (online_id, connected, timestamp) = presence(&mut backend, || {
-            device.poll(STEP).unwrap();
-        });
+        ready(&mut device).await;
+        ready(&mut backend).await;
+        let (online_id, connected, timestamp) = presence(&mut backend, &mut [&mut device]).await;
         assert!(connected && timestamp.is_some());
 
         let target = Target::Ship("abc/%".into());
-        let read = Message::new("query", "backend", Payload::Read(Read::default()));
+        let read = Message::new("query", "backend", Payload::Read(Read::All));
         backend.publish(&target, &read).unwrap();
-        until(|| {
-            backend.poll(STEP).unwrap();
-            match device.poll(STEP).unwrap() {
-                Some(SessionEvent::Message {
-                    target: actual,
-                    message,
-                }) => {
-                    assert_eq!(actual, target);
-                    assert_eq!(*message, read);
-                    true
-                }
-                _ => false,
-            }
-        });
+        let (actual, received) = message(&mut device, &mut [&mut backend]).await;
+        assert_eq!((actual, *received), (target, read.clone()));
 
         // Bypass the send guard with a separate MQTT client to exercise receiver
         // admission for a *live* retained publication.
         let id = format!("test-producer-{}", Uuid::new_v4());
-        let (client, mut connection) = Client::builder(MqttOptions::new(id, ("127.0.0.1", port)))
-            .capacity(4)
-            .build();
-        let mut send_raw = |retain: bool, bytes: Vec<u8>| {
-            client
-                .try_publish(
-                    down.as_str(),
-                    bytes,
-                    PublishOptions::at_least_once().retain(retain),
-                )
-                .unwrap();
-            until(|| {
-                matches!(
-                    connection.recv_timeout(STEP),
-                    Ok(Ok(Event::Incoming(Incoming::PubAck(_))))
-                )
-            });
+        let options = MqttOptions::new(id, ("127.0.0.1", port));
+        let (client, mut events) = AsyncClient::builder(options).capacity(4).build();
+        let mut send_raw = async |retain: bool, bytes: Vec<u8>| {
+            let options = PublishOptions::at_least_once().retain(retain);
+            client.try_publish(down.as_str(), bytes, options).unwrap();
+            raw(&mut events, |packet| {
+                matches!(packet, Incoming::PubAck(_)).then_some(())
+            })
+            .await;
         };
-        let raw: serde_json::Value = serde_json::from_slice(&read.encode().unwrap()).unwrap();
+        let invalid_event = |event| matches!(event, SessionEvent::Invalid { .. }).then_some(());
+        let retained_event =
+            |event| matches!(event, SessionEvent::Rejected(RouteError::Retain)).then_some(());
+        let template: serde_json::Value = serde_json::from_slice(&read.encode().unwrap()).unwrap();
         // An incompatible acknowledgement must produce no response. Publish it
         // ahead of a bad read on the same connection: the first response must
         // be the ack for the read.
-        let mut incompatible_ack = raw.clone();
+        let mut incompatible_ack = template.clone();
         incompatible_ack["id"] = "old-ack".into();
         incompatible_ack["relation"] = "previous".into();
         incompatible_ack["type"] = "de.keo-connectivity.clseedi.ack".into();
         incompatible_ack["data"] = serde_json::json!({"protocol":"2.0.0","errorNumber":0});
-        send_raw(false, serde_json::to_vec(&incompatible_ack).unwrap());
-        until(|| {
-            matches!(
-                device.poll(STEP).unwrap(),
-                Some(SessionEvent::Invalid { .. })
-            )
-        });
+        send_raw(false, serde_json::to_vec(&incompatible_ack).unwrap()).await;
+        until(&mut device, &mut [], invalid_event).await;
         for (id, data, code) in [
             ("wrong-major", serde_json::json!({"protocol":"2.0.0"}), 2u64),
             (
@@ -421,55 +389,35 @@ yhXP/opkAiEAmjF6Q90ThLwvVQWoKN6H14hBYFtOXRY4zmFnW/ibfA0=
                 1u64,
             ),
         ] {
-            let mut invalid = raw.clone();
+            let mut invalid = template.clone();
             invalid["id"] = id.into();
             invalid["data"] = data;
-            send_raw(false, serde_json::to_vec(&invalid).unwrap());
-            until(|| {
-                matches!(
-                    device.poll(STEP).unwrap(),
-                    Some(SessionEvent::Invalid { .. })
-                )
-            });
-            until(|| {
-                device.poll(STEP).unwrap();
-                if let Some(SessionEvent::Message { target, message }) = backend.poll(STEP).unwrap()
-                {
-                    assert_eq!(target, Target::Local);
-                    assert_eq!(message.relation.as_deref(), Some(id));
-                    assert!(
-                        matches!(&message.payload, Payload::Ack(ack) if ack.error_number == code)
-                    );
-                    true
-                } else {
-                    false
-                }
-            });
+            send_raw(false, serde_json::to_vec(&invalid).unwrap()).await;
+            until(&mut device, &mut [], invalid_event).await;
+            let (target, reply) = message(&mut backend, &mut [&mut device]).await;
+            assert_eq!(target, Target::Local);
+            assert_eq!(reply.relation.as_deref(), Some(id));
+            assert!(matches!(&reply.payload, Payload::Ack(ack) if ack.error_number == code));
         }
-        send_raw(true, read.encode().unwrap());
-        until(|| matches!(device.poll(STEP), Err(Error::Route(RouteError::Retain))));
+        send_raw(true, read.encode().unwrap()).await;
+        until(&mut device, &mut [], retained_event).await;
 
         drop(device);
-        let (offline_id, connected, timestamp) = presence(&mut backend, || {});
+        let (offline_id, connected, timestamp) = presence(&mut backend, &mut []).await;
         assert!(!connected && timestamp.is_none());
         assert_ne!(online_id, offline_id);
 
         // A fresh subscription receives the same stored offline will.
         let mut observer = make(Role::Backend, "observer");
-        ready(&mut observer);
-        assert_eq!(presence(&mut observer, || {}), (offline_id, false, None));
+        ready(&mut observer).await;
+        let stored = presence(&mut observer, &mut []).await;
+        assert_eq!(stored, (offline_id, false, None));
         let mut reconnected = make(Role::LocalDevice, "device");
-        ready(&mut reconnected);
+        ready(&mut reconnected).await;
         // Retained control is rejected on subscription replay too.
-        until(|| {
-            matches!(
-                reconnected.poll(STEP),
-                Err(Error::Route(RouteError::Retain))
-            )
-        });
-        let (reconnected_id, connected, timestamp) = presence(&mut backend, || {
-            reconnected.poll(STEP).unwrap();
-        });
+        until(&mut reconnected, &mut [], retained_event).await;
+        let (reconnected_id, connected, timestamp) =
+            presence(&mut backend, &mut [&mut reconnected]).await;
         assert!(connected && timestamp.is_some());
         assert_ne!(reconnected_id, online_id);
     }

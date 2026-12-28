@@ -1,6 +1,6 @@
 # Certificate-bound broker authorization
 
-The profile provisions three principals on EMQX 5.8.6. The broker verifies client certificates against the operator's private CA and maps their common names to both MQTT username and client ID. A client can replace its own session by reconnecting. It cannot claim another device's identity in CONNECT. This profile allows one active session per certificate CN. The fixture connects the backend to one route at a time. Concurrent backend sessions need distinct provisioned CNs and matching ACL entries. Keep the private CA's issuance policy under operator control. [EMQX certificate mapping](https://docs.emqx.com/en/emqx/latest/guides/access-control/authn/x509.html)
+EMQX 5.8.6 verifies client certificates against your private CA and uses the common name as MQTT username and client ID. A client cannot claim another device's identity in CONNECT. Each common name has one active session, so concurrent backend sessions need their own names and ACL entries. [EMQX certificate mapping](https://docs.emqx.com/en/emqx/latest/guides/access-control/authn/x509.html)
 
 | Certificate CN | Can subscribe | Can publish |
 | --- | --- | --- |
@@ -8,7 +8,7 @@ The profile provisions three principals on EMQX 5.8.6. The broker verifies clien
 | device-b | Exact filter `grid/down/B/#` | `grid/up/B` and descendants |
 | backend | Exact filters `grid/up/A/#` and `grid/up/B/#` | Both downstream device trees |
 
-The terminal deny rule covers additional devices, broad filters and unauthorized writes. EMQX returns MQTT 5 authorization reason codes on this profile. The rules cover MQTT operations and topics. Applications decide who may issue sensitive operations within one authorized command topic.
+A final rule denies everything else. The rules cover topics only: your application decides who may send which command.
 
 ## Run the checks
 
@@ -16,7 +16,7 @@ The terminal deny rule covers additional devices, broad filters and unauthorized
 scripts/check-mqtt.sh
 ```
 
-The script requires Cargo, Docker and OpenSSL. It creates ephemeral identities, mounts the ACL and server credentials into a pinned broker, and exposes only its TLS MQTT listener on a random loopback port. A separate anonymous broker runs the protocol-only tests. The ACL test supplies device A's valid certificate while claiming device B's client ID and the backend's username. It asserts that EMQX rejects both a B-specific and a fleet-wide telemetry subscription with SUBACK `NotAuthorized` and rejects a valid CLS.EEDI control to B with PUBACK `NotAuthorized`. In the same run, B receives its authorized backend read and returns a correlated meter observation. A receives its own subsequent message. The tests run once with each TLS crypto provider.
+It needs Cargo, Docker and OpenSSL. Device A presents its own certificate but claims B's client ID and the backend's username. EMQX must refuse its subscriptions to B's telemetry and to the whole fleet, and its control to B, with `NotAuthorized`. An authorized read of B and a message to A must still pass. The tests run with each TLS crypto provider.
 
 ## Configure an equivalent listener
 

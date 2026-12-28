@@ -5,7 +5,7 @@ use cls_eedi::{
     engine::{
         Backend, BackendEvent, Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome,
     },
-    wire::{Control, Limit, Message, Payload, Power},
+    wire::{Control, Limit, Message, Payload, Power, Property, Read, UseCase},
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -64,11 +64,11 @@ fn load<T: DeserializeOwned>(directory: &Path, name: &str) -> Result<T> {
 }
 
 fn backend() -> Backend {
-    Backend::new(ROUTE, "backend", 8)
+    Backend::new(ROUTE, "backend")
 }
 
 fn device() -> LocalDevice {
-    LocalDevice::new(ControlPath::ControlBox, ROUTE, "local-device", false, 8)
+    LocalDevice::new(ControlPath::ControlBox, ROUTE, "local-device")
 }
 
 fn boundary(name: &str) -> Result<()> {
@@ -116,7 +116,7 @@ fn submit(directory: &Path) -> Result<()> {
     )?;
 
     let mut device = device();
-    device.capabilities("equipment-capabilities", vec!["lpc".into()], now)?;
+    device.capabilities("equipment-capabilities", vec![UseCase::Lpc], now)?;
     let DeviceEvent::Apply { request_id } =
         device.receive(ROUTE, &Message::decode(&bytes)?, "unused", now)?
     else {
@@ -199,9 +199,7 @@ fn recover(directory: &Path) -> Result<()> {
     };
     assert_eq!(*cached, ack);
     let outcome = backend.receive(ROUTE, &ack, "unused", now)?;
-    assert!(
-        matches!(outcome, BackendEvent::Acknowledged { request_id, error_number: 0 } if request_id == ID)
-    );
+    assert!(matches!(outcome, BackendEvent::Accepted { request_id } if request_id == ID));
     save(
         directory,
         "backend.json",
@@ -211,7 +209,7 @@ fn recover(directory: &Path) -> Result<()> {
         },
     )?;
 
-    let read = backend.read("readback", vec!["limits".into()])?;
+    let read = backend.read("readback", Read::only([Property::Limits]))?;
     let DeviceEvent::Reply(state) = device.receive(ROUTE, &read, "readback-state", now)? else {
         return Err("device did not return state".into());
     };

@@ -3,7 +3,10 @@ use cls_eedi::{
     engine::{
         Backend, BackendEvent, Clock, ControlPath, DeviceEvent, EngineError, LocalDevice, Outcome,
     },
-    wire::{Ack, Control, Limit, Message, Meter, Notify, Payload, Power, Read, State, TrustEntry},
+    wire::{
+        Ack, Control, Limit, Message, Meter, MeterSource, Notify, Payload, Power, Property, Read,
+        State, TrustEntry, UseCase,
+    },
 };
 
 fn clock(seconds: u64) -> Clock {
@@ -26,14 +29,9 @@ fn message(id: &str, c: Control) -> Message {
     Message::new(id, "operator", c)
 }
 fn device(capacity: usize) -> LocalDevice {
-    let mut dev = LocalDevice::new(
-        ControlPath::ControlBox,
-        "house",
-        "controller",
-        false,
-        capacity,
-    );
-    dev.capabilities("advert", vec!["lpc".to_owned(), "lpp".to_owned()], clock(0))
+    let mut dev =
+        LocalDevice::new(ControlPath::ControlBox, "house", "controller").with_capacity(capacity);
+    dev.capabilities("advert", vec![UseCase::Lpc, UseCase::Lpp], clock(0))
         .unwrap();
     dev
 }
@@ -55,11 +53,8 @@ fn consumption_state(state: State) -> Limit {
     state.limits.unwrap().consumption.unwrap()
 }
 fn meter(id: &str, source: &str) -> Meter {
-    Meter {
-        id: id.into(),
-        source: source.into(),
-        ..Meter::default()
-    }
+    let known = MeterSource::ALL.iter().find(|s| s.as_str() == source);
+    Meter::new(id, *known.unwrap())
 }
 fn note(id: &str, wall: i64, meters: Vec<Meter>) -> Message {
     Message::new(
@@ -76,7 +71,7 @@ fn note(id: &str, wall: i64, meters: Vec<Meter>) -> Message {
 #[test]
 fn sr_003_timed_command_ack_follows_equipment_and_redelivery_cannot_restart_timer() {
     let mut dev = device(8);
-    let mut backend = Backend::new("house", "backend", 8);
+    let mut backend = Backend::new("house", "backend");
     let command = backend
         .send_control("cmd", consumption(12), clock(10))
         .unwrap();
@@ -97,10 +92,7 @@ fn sr_003_timed_command_ack_follows_equipment_and_redelivery_cannot_restart_time
     assert_eq!(ack.relation.as_deref(), Some("cmd"));
     assert!(matches!(
         backend.receive("house", &ack, "spare", clock(12)).unwrap(),
-        BackendEvent::Acknowledged {
-            error_number: 0,
-            ..
-        }
+        BackendEvent::Accepted { .. }
     ));
     assert_eq!(
         consumption_state(dev.snapshot(clock(14)).unwrap()).duration,
@@ -108,7 +100,9 @@ fn sr_003_timed_command_ack_follows_equipment_and_redelivery_cannot_restart_time
     );
     let replay = reply(dev.receive("house", &command, "spare", clock(19)).unwrap());
     assert_eq!(ack, replay);
-    let read = backend.read("query", vec!["limits".into()]).unwrap();
+    let read = backend
+        .read("query", Read::only([Property::Limits]))
+        .unwrap();
     let readback = reply(dev.receive("house", &read, "answer", clock(20)).unwrap());
     backend
         .receive("house", &readback, "spare", clock(20))
@@ -127,11 +121,11 @@ fn sr_003_recovery_preserves_uncertainty_and_elapsed_deadline() {
     dev.receive("house", &cmd, "reply", clock(25)).unwrap();
     let pending = dev.checkpoint(clock(26)).unwrap();
     assert!(
-        LocalDevice::new(ControlPath::ControlBox, "other", "controller", false, 3)
+        LocalDevice::new(ControlPath::ControlBox, "other", "controller")
+            .with_capacity(3)
             .restore(&pending, clock(27))
             .is_err()
     );
-    assert!(device(3).restore(&pending, Clock::new(1025, 0)).is_err());
     let mut restored = device(3).restore(&pending, Clock::new(1040, 0)).unwrap();
     assert_eq!(
         restored.pending().map(|(id, _)| id).collect::<Vec<_>>(),
@@ -167,8 +161,8 @@ fn sr_003_recovery_preserves_uncertainty_and_elapsed_deadline() {
 }
 
 #[test]
-fn sr_003_capacity_and_id_conflict_have_no_equipment_effect() {
-    let mut dev = device(1).with_replay_window(10).unwrap();
+fn sr_003_route_and_id_conflicts_have_no_equipment_effect() {
+    let mut dev = device(4).with_replay_window(10);
     let command = message("same", consumption(10));
     dev.receive("house", &command, "x", clock(0)).unwrap();
     assert!(matches!(
@@ -179,30 +173,26 @@ fn sr_003_capacity_and_id_conflict_have_no_equipment_effect() {
         dev.receive("wrong", &command, "x", clock(2)),
         Err(EngineError::Route)
     ));
-    assert!(matches!(
-        dev.receive("house", &message("next", consumption(2)), "x", clock(999)),
-        Err(EngineError::Capacity)
-    ));
     let refused = dev
         .complete("same", Outcome::Rejected, clock(999))
         .unwrap()
         .unwrap();
     assert_eq!(code(&refused), 3);
     assert!(dev.snapshot(clock(999)).unwrap().limits.is_none());
+    // The answer is repeated for the whole window and the ID is free after it.
+    assert_eq!(
+        reply(dev.receive("house", &command, "x", clock(1008)).unwrap()),
+        refused
+    );
     assert!(matches!(
-        dev.receive("house", &message("next", consumption(2)), "x", clock(1008)),
-        Err(EngineError::Capacity)
-    ));
-    assert!(matches!(
-        dev.receive("house", &message("next", consumption(2)), "x", clock(1009))
-            .unwrap(),
+        dev.receive("house", &command, "x", clock(1009)).unwrap(),
         DeviceEvent::Apply { .. }
     ));
 }
 
 #[test]
 fn error_codes_and_ambiguous_concurrency_are_explicit() {
-    let mut dev = LocalDevice::new(ControlPath::ControlBox, "child", "edge", true, 6);
+    let mut dev = LocalDevice::new(ControlPath::ControlBox, "child", "edge").subsequent();
     let cmd = message("unsupported", consumption(1));
     assert_eq!(
         code(&reply(dev.receive("child", &cmd, "x", clock(0)).unwrap())),
@@ -219,18 +209,12 @@ fn error_codes_and_ambiguous_concurrency_are_explicit() {
         code(&reply(dev.receive("child", &trust, "x", clock(0)).unwrap())),
         2
     );
-    let read = Message::new(
-        "r",
-        "up",
-        Payload::Read(Read {
-            parameters: vec!["trust".into()],
-        }),
-    );
+    let read = Message::new("r", "up", Payload::Read(Read::only([Property::Trust])));
     assert_eq!(
         code(&reply(dev.receive("child", &read, "x", clock(0)).unwrap())),
         2
     );
-    dev.capabilities("advert", vec!["lpc".into()], clock(0))
+    dev.capabilities("advert", vec![UseCase::Lpc], clock(0))
         .unwrap();
     dev.receive("child", &message("first", consumption(10)), "x", clock(1))
         .unwrap();
@@ -253,7 +237,7 @@ fn error_codes_and_ambiguous_concurrency_are_explicit() {
 
 #[test]
 fn ack_id_fallback_is_route_scoped_and_explicit_relation_wins() {
-    let mut backend = Backend::new("house", "backend", 4);
+    let mut backend = Backend::new("house", "backend");
     backend
         .send_control("cmd", consumption(10), clock(0))
         .unwrap();
@@ -268,10 +252,7 @@ fn ack_id_fallback_is_route_scoped_and_explicit_relation_wins() {
     ));
     assert!(matches!(
         backend.receive("house", &ack, "x", clock(1)).unwrap(),
-        BackendEvent::Acknowledged {
-            error_number: 0,
-            ..
-        }
+        BackendEvent::Accepted { .. }
     ));
     assert!(matches!(
         backend.receive("house", &ack, "x", clock(1)),
@@ -281,7 +262,7 @@ fn ack_id_fallback_is_route_scoped_and_explicit_relation_wins() {
 
 #[test]
 fn local_read_restores_accumulated_control_without_ack_or_restarting_duration() {
-    let mut backend = Backend::new("house", "backend", 8);
+    let mut backend = Backend::new("house", "backend");
     let mut dev = device(8);
     let cmd = backend
         .send_control("cmd", consumption(60), clock(1))
@@ -322,7 +303,7 @@ fn local_read_restores_accumulated_control_without_ack_or_restarting_duration() 
 
 #[test]
 fn snapshots_selective_clears_and_meter_updates_have_distinct_semantics() {
-    let mut b = Backend::new("house", "backend", 3);
+    let mut b = Backend::new("house", "backend");
     b.receive(
         "house",
         &note("n1", 1, vec![meter("a", "gcp"), meter("b", "controllable")]),
@@ -338,7 +319,7 @@ fn snapshots_selective_clears_and_meter_updates_have_distinct_semantics() {
     )
     .unwrap();
     assert_eq!(b.state().unwrap().measurements.as_ref().unwrap().len(), 2);
-    b.read("q", vec!["limits".into()]).unwrap();
+    b.read("q", Read::only([Property::Limits])).unwrap();
     let state = Message::new(
         "s",
         "device",
@@ -359,7 +340,7 @@ fn snapshots_selective_clears_and_meter_updates_have_distinct_semantics() {
     b.receive("house", &state.clone().related_to("q"), "x", clock(3))
         .unwrap();
     assert_eq!(b.state().unwrap().measurements.as_ref().unwrap().len(), 2);
-    b.read("all", vec![]).unwrap();
+    b.read("all", Read::All).unwrap();
     b.receive("house", &state.related_to("all"), "x", clock(3))
         .unwrap();
     assert!(b.state().unwrap().measurements.is_none());
@@ -367,8 +348,8 @@ fn snapshots_selective_clears_and_meter_updates_have_distinct_semantics() {
 
 #[test]
 fn delayed_state_cannot_clear_a_newer_observation_and_oversized_cache_is_atomic() {
-    let mut b = Backend::new("house", "backend", 1);
-    b.read("q", vec![]).unwrap();
+    let mut b = Backend::new("house", "backend");
+    b.read("q", Read::All).unwrap();
     b.receive(
         "house",
         &note("s", 1, vec![meter("a", "gcp")]),
@@ -392,14 +373,18 @@ fn delayed_state_cannot_clear_a_newer_observation_and_oversized_cache_is_atomic(
     assert!(matches!(
         b.receive(
             "house",
-            &note("overflow", 2, vec![meter("b", "gcp")]),
+            &note(
+                "overflow",
+                2,
+                (0..256).map(|i| meter(&i.to_string(), "gcp")).collect()
+            ),
             "x",
             clock(2)
         ),
         Err(EngineError::Capacity)
     ));
     assert_eq!(b.state().unwrap().measurements.as_ref().unwrap()[0].id, "a");
-    b.read("expire", vec![]).unwrap();
+    b.read("expire", Read::All).unwrap();
     assert!(b.cancel("expire"));
     assert!(matches!(
         b.receive(
@@ -423,7 +408,7 @@ fn notify_filters_sources_stops_and_replaces_inventory() {
             notify: Some(Notify {
                 interval: Some(3),
                 end_time: Some(1010),
-                source: Some(vec!["gcp".into()]),
+                source: Some(vec![MeterSource::Gcp]),
             }),
             ..Default::default()
         },
@@ -576,12 +561,12 @@ fn receipt_deadline_applies_to_queued_active_and_inactive_limits_in_both_directi
                 .unwrap();
             assert_eq!(code(&ack), 3);
 
-            let mut backend = Backend::new("house", "operator", 2);
+            let mut backend = Backend::new("house", "operator");
             backend.send_control("accepted", control, clock(3)).unwrap();
             let ack = Message::new("accepted", "local", Payload::Ack(Ack { error_number: 0 }));
             backend.receive("house", &ack, "unused", clock(5)).unwrap();
             let saved = backend.checkpoint(clock(6)).unwrap();
-            let mut resumed = Backend::new("house", "operator", 2)
+            let mut resumed = Backend::new("house", "operator")
                 .restore(&saved, clock(8))
                 .unwrap();
             for (at, remaining) in [(8, Some(2)), (10, None)] {

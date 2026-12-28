@@ -2,7 +2,7 @@ use cls_eedi::engine::{
     Backend, BackendEvent, Clock, ControlPath, DeviceEvent, InstalledCertificate, LocalDevice,
     Outcome,
 };
-use cls_eedi::wire::{Control, Message, TrustEntry};
+use cls_eedi::wire::{Control, Message, Property, Read, TrustEntry};
 use eebus::cert::{self, CertParams};
 use eebus::runtime::{TrustStore, TrustedPeer};
 use eebus::ship::{Fingerprint, Ski, TrustLevel};
@@ -100,13 +100,15 @@ impl Fixture {
             .unwrap();
         let ack = roundtrip(&ack);
         assert_eq!(ack.relation.as_deref(), Some(id.as_str()));
-        let BackendEvent::Acknowledged {
-            request_id,
-            error_number,
-        } = self.backend.receive("site", &ack, "unused", now).unwrap()
-        else {
-            panic!("expected an acknowledgement")
-        };
+        let (request_id, error_number) =
+            match self.backend.receive("site", &ack, "unused", now).unwrap() {
+                BackendEvent::Accepted { request_id } => (request_id, 0),
+                BackendEvent::Refused {
+                    request_id,
+                    error_number,
+                } => (request_id, error_number),
+                event => panic!("expected an acknowledgement, not {event:?}"),
+            };
         assert_eq!(request_id, id);
         error_number
     }
@@ -115,7 +117,7 @@ impl Fixture {
         let now = Clock::new(1000 + i64::from(tick), u64::from(tick));
         let read = self
             .backend
-            .read(&format!("read-{tick}"), vec!["trust".into()])
+            .read(&format!("read-{tick}"), Read::only([Property::Trust]))
             .unwrap();
         let DeviceEvent::Reply(reply) = self
             .device
@@ -152,7 +154,12 @@ impl Fixture {
         let mut expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
         actual.sort();
         expected.sort();
-        let mut peer: Vec<_> = self.peer.all().iter().map(ToString::to_string).collect();
+        let mut peer: Vec<_> = self
+            .peer
+            .peers()
+            .iter()
+            .map(|peer| peer.ski().to_string())
+            .collect();
         peer.sort();
         assert_eq!(actual, peer);
         assert_eq!(actual, expected);
@@ -170,8 +177,8 @@ fn certificate_and_direct_ski_replacement_rejection_and_removal() {
         .ski;
     let mut f = Fixture {
         peer: TrustStore::new(),
-        backend: Backend::new("site", "backend", 16),
-        device: LocalDevice::new(ControlPath::ControlBox, "site", "adapter", false, 16),
+        backend: Backend::new("site", "backend"),
+        device: LocalDevice::new(ControlPath::ControlBox, "site", "adapter"),
     };
     let certificate = TrustEntry {
         certificate: Some(hex::encode_upper(identity.certificate_der())),

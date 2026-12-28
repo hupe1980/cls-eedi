@@ -2,10 +2,10 @@
 use cls_eedi::{
     engine::{Backend, BackendEvent, Clock, EngineError},
     transport::{
-        mqtt::{Broker, Error as MqttError, Session, SessionEvent},
+        mqtt::{Broker, Session, SessionEvent},
         Role, Routes, Target,
     },
-    wire::{DecodeLimits, Payload, TrustReport},
+    wire::{Payload, Property, Read, TrustReport},
 };
 use std::{
     env,
@@ -27,7 +27,7 @@ struct Query {
     port: u16,
     routes: Routes,
     target: Target,
-    fields: Vec<String>,
+    fields: Vec<Property>,
     trust_summary: bool,
     timeout: Duration,
 }
@@ -54,18 +54,14 @@ impl Query {
                     routes = routes.with_ship(value.clone())?;
                     target = Target::Ship(value);
                 }
-                "--field"
-                    if matches!(
-                        value.as_str(),
-                        "limits"
-                            | "failsafes"
-                            | "measurements"
-                            | "notify"
-                            | "supportedEebusUseCases"
-                    ) =>
-                {
-                    if !fields.contains(&value) {
-                        fields.push(value);
+                "--field" => {
+                    // Trust holds pairing secrets, so only the summary may read it.
+                    let field = Property::ALL
+                        .iter()
+                        .find(|p| p.as_str() == value && **p != Property::Trust)
+                        .ok_or(USAGE)?;
+                    if !fields.contains(field) {
+                        fields.push(*field);
                     }
                 }
                 "--timeout" => {
@@ -81,9 +77,9 @@ impl Query {
             if target != Target::Local || !fields.is_empty() {
                 return Err("--trust-summary requires a local target and cannot be combined with --ship or --field".into());
             }
-            fields.push("trust".into());
+            fields.push(Property::Trust);
         } else if fields.is_empty() {
-            fields.push("limits".into());
+            fields.push(Property::Limits);
         }
         Ok(Self {
             port,
@@ -96,21 +92,11 @@ impl Query {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args().skip(1).peekable();
-    if matches!(args.peek().map(String::as_str), Some("--help" | "-h")) {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let query = Query::parse(args)?;
+async fn run(query: Query) -> Result<String, Box<dyn Error>> {
     let id = Uuid::new_v4().to_string();
     let route = query.routes.topic(Role::Backend, &query.target)?;
-    let mut backend = Backend::new(
-        &route,
-        "mqtt-read",
-        DecodeLimits::default().entries_per_container,
-    );
-    let request = backend.read(&id, query.fields)?;
+    let mut backend = Backend::new(&route, "mqtt-read");
+    let request = backend.read(&id, Read::Only(query.fields))?;
     let broker = Broker::loopback(
         &format!("read-{id}"),
         Ipv4Addr::LOCALHOST.into(),
@@ -118,81 +104,76 @@ fn run() -> Result<(), Box<dyn Error>> {
     )?;
     let mut session = Session::new(broker, Role::Backend, query.routes, "mqtt-read")?;
     let start = Instant::now();
-    let remaining = || {
-        query
-            .timeout
-            .checked_sub(start.elapsed())
-            .ok_or("timed out waiting for a correlated state reply")
-    };
     loop {
-        let event = match session.poll(remaining()?) {
-            Err(MqttError::Route(_)) => continue,
-            result => result?,
+        let message = match session.next().await? {
+            SessionEvent::Ready => {
+                session.publish(&query.target, &request)?;
+                continue;
+            }
+            SessionEvent::Undelivered { reason, .. } => {
+                return Err(format!("the read did not reach the device: {reason:?}").into())
+            }
+            SessionEvent::Message { target, message } if target == query.target => message,
+            _ => continue,
         };
-        match event {
-            Some(SessionEvent::Ready) => session.publish(&query.target, &request)?,
-            Some(SessionEvent::Message { target, message })
-                if target == query.target
-                    && (message.relation.as_deref() == Some(&id)
-                        || (matches!(message.payload, Payload::Ack(_))
-                            && message.relation.is_none()
-                            && message.id == id)) =>
-            {
-                let unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)?
-                    .as_secs()
-                    .try_into()?;
-                let clock = Clock::new(unix, start.elapsed().as_secs());
-                let event = match backend.receive(
-                    &route,
-                    &message,
-                    &Uuid::new_v4().to_string(),
-                    clock,
-                ) {
-                    Err(EngineError::Unexpected)
-                        if matches!(message.payload, Payload::State(_)) =>
-                    {
-                        return Err(
-                            "device returned a state reply outside the requested field selection"
-                                .into(),
-                        )
-                    }
-                    result => result?,
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let clock = Clock::new(unix.try_into()?, start.elapsed().as_secs());
+        // A peer may answer without `relation` and repeat the request's ID in an ack.
+        let ours = message.relation.as_deref() == Some(&id);
+        let is_ack = matches!(message.payload, Payload::Ack(_));
+        if !ours && !(is_ack && message.relation.is_none() && message.id == id) {
+            continue;
+        }
+        match backend.receive(&route, &message, &Uuid::new_v4().to_string(), clock) {
+            Ok(BackendEvent::StateUpdated) => {
+                let Payload::State(state) = &message.payload else {
+                    return Err("expected a state".into());
                 };
-                match event {
-                    BackendEvent::StateUpdated if message.relation.as_deref() == Some(&id) => {
-                        let result = if query.trust_summary {
-                            let Payload::State(state) = &message.payload else {
-                                return Err("expected a correlated trust state".into());
-                            };
-                            serde_json::to_vec(&TrustReport::from_state(state))?
-                        } else {
-                            message.encode()?
-                        };
-                        session.disconnect(remaining()?)?;
-                        println!("{}", std::str::from_utf8(&result)?);
-                        return Ok(());
-                    }
-                    BackendEvent::Acknowledged { error_number, .. } => {
-                        return Err(format!(
-                            "device rejected read with CLS.EEDI error {error_number}"
-                        )
-                        .into());
-                    }
-                    _ => return Err("unexpected response to read".into()),
-                }
+                let output = if query.trust_summary {
+                    serde_json::to_vec(&TrustReport::from_state(state))?
+                } else {
+                    message.encode()?
+                };
+                session.disconnect(Duration::from_secs(2)).await?;
+                return Ok(String::from_utf8(output)?);
             }
-            Some(SessionEvent::NoSubscribers { .. }) => {
-                return Err("broker reported no subscriber on the selected route".into())
+            Ok(BackendEvent::Refused { error_number, .. }) => {
+                return Err(
+                    format!("device rejected read with CLS.EEDI error {error_number}").into(),
+                )
             }
-            _ => {}
+            Ok(BackendEvent::Stale) => {
+                return Err("newer state arrived before the reply; read again".into())
+            }
+            Err(EngineError::Unexpected) if !is_ack => {
+                return Err(
+                    "device returned a state reply outside the requested field selection".into(),
+                )
+            }
+            Ok(_) => return Err("unexpected response to read".into()),
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("mqtt_read: {error}");
-        std::process::exit(1);
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let mut args = env::args().skip(1).peekable();
+    if matches!(args.peek().map(String::as_str), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return;
+    }
+    let result = match Query::parse(args) {
+        Ok(query) => tokio::time::timeout(query.timeout, run(query))
+            .await
+            .unwrap_or_else(|_| Err("timed out waiting for a correlated state reply".into())),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(output) => println!("{output}"),
+        Err(error) => {
+            eprintln!("mqtt_read: {error}");
+            std::process::exit(1);
+        }
     }
 }
